@@ -313,28 +313,21 @@ func (o *Overlay) sessionIDFromContext(ctx context.Context) string {
 	return stdioSessionKey
 }
 
-// capabilitiesToMeta re-encodes caps as a plain map, field by field, rather than letting
-// encoding/json marshal the *mcp.ClientCapabilities struct directly. This matters: a
-// legacy client typically declares a capability as an empty object (e.g.
-// {"elicitation": {}}) meaning only "I support this," and mcp.ClientCapabilities.
-// HasElicitation() correctly reads that as caps.Elicitation being a non-nil (if
-// zero-length) map. But Go's encoding/json omitempty treats ANY zero-length map as
-// "empty" regardless of nilness — so marshaling the struct directly would silently drop
-// that declared-but-empty field, and the inner server would see no elicitation capability
-// at all. Building the map by hand, keyed on nil-ness rather than length, preserves it.
+// capabilitiesToMeta re-encodes a legacy session's capabilities as the inner server's
+// clientCapabilities. It forwards extensions (except Tasks, below) and deliberately drops
+// roots, sampling and elicitation.
+//
+// In 2026-07-28 those three only tell a tool "you may ask me through an input_required
+// (MRTR) result", and a legacy revision cannot answer one: the overlay never emulates MRTR
+// and replaces such a result with a refusal (mrtrRefusalResult). Forwarding them made
+// HasElicitation() true for a legacy client that declared elicitation, so a tool that asks
+// only when the client can answer (and otherwise falls back, as the house pattern requires)
+// asked anyway and the client got the refusal instead of the fallback. Dropping them makes
+// such a client look exactly like one that declared nothing, which is what it can handle.
 func capabilitiesToMeta(caps *mcp.ClientCapabilities) map[string]interface{} {
 	out := map[string]interface{}{}
 	if caps == nil {
 		return out
-	}
-	if caps.Roots != nil {
-		out["roots"] = caps.Roots
-	}
-	if caps.Sampling != nil {
-		out["sampling"] = caps.Sampling
-	}
-	if caps.Elicitation != nil {
-		out["elicitation"] = caps.Elicitation
 	}
 	if caps.Extensions != nil {
 		ext := make(map[string]json.RawMessage, len(caps.Extensions))

@@ -3,6 +3,7 @@ package compat
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -220,35 +221,76 @@ func TestStdioImplicitSession(t *testing.T) {
 	}
 }
 
-func TestSessionCapabilitiesVisibleMidCall(t *testing.T) {
-	o, _, _ := newTestOverlay(t, Config{})
+// legacyCall initializes a legacy session declaring caps and makes one tools/call in it.
+func legacyCall(t *testing.T, o *Overlay, caps map[string]interface{}, tool string, args map[string]interface{}) (legacyToolCallResult, string) {
+	t.Helper()
 	bw := transport.NewBufferedResponseWriter()
-	body := mustMarshal(t, json.RawMessage("1"), "initialize",
-		legacyInitParams("2025-11-25", map[string]interface{}{"elicitation": map[string]interface{}{}}))
-	o.HandleMessage(context.Background(), body, bw)
+	o.HandleMessage(context.Background(), mustMarshal(t, json.RawMessage("1"), "initialize", legacyInitParams("2025-11-25", caps)), bw)
 	sessionID := bw.ResponseHeaders()[transport.SessionIDHeader]
 	if sessionID == "" {
 		t.Fatal("expected a minted session id")
 	}
-
 	ctx := transport.WithRequestInfo(context.Background(), &transport.RequestInfo{SessionID: sessionID})
 	callBW := transport.NewBufferedResponseWriter()
-	callBody := mustMarshal(t, json.RawMessage("2"), "tools/call", map[string]interface{}{
-		"name":      "confirm_delete",
-		"arguments": map[string]interface{}{"count": 3},
-	})
-	o.HandleMessage(ctx, callBody, callBW)
-
+	o.HandleMessage(ctx, mustMarshal(t, json.RawMessage("2"), "tools/call", map[string]interface{}{"name": tool, "arguments": args}), callBW)
 	var result legacyToolCallResult
 	decodeResult(t, callBW.Message(), &result)
-	if !result.IsError {
-		t.Fatal("expected isError:true (the MRTR refusal), got a normal result")
+	return result, string(callBW.Message())
+}
+
+// A legacy session's capabilities reach the tool mid-call, except the three a tool can only
+// use through an input_required result (which a legacy client cannot answer) and Tasks.
+func TestSessionCapabilitiesVisibleMidCall(t *testing.T) {
+	o, reg, _ := newTestOverlay(t, Config{})
+	reg.Register(mcp.Tool{Name: "caps_probe", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		func(ctx context.Context, req *mcp.ToolRequest) (mcp.Result, error) {
+			c := req.ClientCapabilities
+			_, custom := c.Extensions["com.example/custom"]
+			_, tasks := c.Extensions[mcp.TasksExtensionID]
+			return &mcp.ToolCallResult{Content: []mcp.Content{mcp.Text(fmt.Sprintf("elicitation=%v sampling=%v roots=%v custom=%v tasks=%v",
+				c.HasElicitation(), c.HasSampling(), c.HasRoots(), custom, tasks))}}, nil
+		})
+	caps := map[string]interface{}{
+		"elicitation": map[string]interface{}{},
+		"sampling":    map[string]interface{}{},
+		"roots":       map[string]interface{}{"listChanged": true},
+		"extensions": map[string]interface{}{
+			"com.example/custom": map[string]interface{}{},
+			mcp.TasksExtensionID: map[string]interface{}{},
+		},
 	}
-	if len(result.Content) == 0 || !strings.Contains(result.Content[0].Text, mcp.ProtocolVersion) {
-		t.Errorf("expected the MRTR refusal to name %s, got %+v", mcp.ProtocolVersion, result.Content)
+	result, _ := legacyCall(t, o, caps, "caps_probe", map[string]interface{}{})
+	want := "elicitation=false sampling=false roots=false custom=true tasks=false"
+	if result.IsError || len(result.Content) == 0 || result.Content[0].Text != want {
+		t.Fatalf("got %+v, want %q", result, want)
 	}
-	if raw := string(callBW.Message()); strings.Contains(raw, "inputRequests") || strings.Contains(raw, "requestState") {
-		t.Errorf("legacy response leaked MRTR fields: %s", raw)
+}
+
+// A legacy client that declares elicitation gets the tool's own fallback, not the MRTR
+// refusal: it cannot answer an input_required result, so it must look like a client that
+// declared nothing.
+func TestLegacyElicitationGetsToolFallback(t *testing.T) {
+	o, _, _ := newTestOverlay(t, Config{})
+	result, raw := legacyCall(t, o, map[string]interface{}{"elicitation": map[string]interface{}{}},
+		"confirm_delete", map[string]interface{}{"count": 3})
+	if !result.IsError || len(result.Content) == 0 || !strings.Contains(result.Content[0].Text, "did not declare") {
+		t.Fatalf("expected confirm_delete's no-elicitation fallback, got %+v", result.Content)
+	}
+	if strings.Contains(raw, mcp.ProtocolVersion) || strings.Contains(raw, "inputRequests") || strings.Contains(raw, "requestState") {
+		t.Errorf("expected the fallback, not the MRTR refusal or MRTR fields: %s", raw)
+	}
+}
+
+// An input_required result that still reaches the overlay (a tool that asks without checking
+// the client's capabilities) is replaced by the refusal and leaks no MRTR fields.
+func TestDowngradeRefusesInputRequired(t *testing.T) {
+	raw := json.RawMessage(`{"resultType":"input_required","inputRequests":{"k":{"method":"elicitation/create"}},"requestState":"abc"}`)
+	out := string(downgradeResult(raw))
+	if !strings.Contains(out, mcp.ProtocolVersion) || !strings.Contains(out, `"isError":true`) {
+		t.Errorf("expected the MRTR refusal, got %s", out)
+	}
+	if strings.Contains(out, "inputRequests") || strings.Contains(out, "requestState") || strings.Contains(out, "resultType") {
+		t.Errorf("refusal leaked MRTR fields: %s", out)
 	}
 }
 

@@ -164,6 +164,9 @@ everywhere else in this file. See [LEGACY-COMPAT.md](LEGACY-COMPAT.md).
   and `capabilities.extensions` reaches the legacy handshake because `mcp.ServerCapabilities` has a
   typed field for it
 - Refusing MRTR (`input_required`) results visibly to legacy clients, which have no way to answer one
+- Not forwarding a legacy client's `roots`, `sampling` or `elicitation` to the inner server
+  (`capabilitiesToMeta`), so a tool that checks `HasElicitation()` takes its fallback instead of
+  asking a question the client cannot answer (v0.13.1)
 
 ### Auth Layer (`auth/`)
 Implements authentication and authorization for HTTP/SSE mode.

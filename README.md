@@ -163,7 +163,7 @@ rationale, the hard-cutover decisions, and a worked wire-to-Go-types example.
 ## Using this library from another project
 
 ```bash
-go get github.com/spirilis/generic-go-mcp@v0.13.0
+go get github.com/spirilis/generic-go-mcp@v0.13.1
 ```
 
 ## Quick Start

@@ -130,8 +130,19 @@ modern revision:
 {"content":[{"type":"text","text":"This tool needs additional input before it can run, which requires MCP protocol revision 2026-07-28 (Multi Round-Trip Requests). The negotiated revision has no equivalent."}],"isError":true}
 ```
 
-leaking no `inputRequests` or `requestState`. `examples/tools/confirm.go` (`confirm_delete`) is the
-reference MRTR tool and exercises exactly this path when called by a legacy client.
+leaking no `inputRequests` or `requestState`.
+
+**So tools never see a legacy client as able to answer (v0.13.1).** The overlay does not forward a
+legacy client's `roots`, `sampling` or `elicitation` capabilities to the inner server: in 2026-07-28
+they only mean "you may ask me through `input_required`", which a legacy client cannot answer.
+`HasElicitation()`, `HasSampling()` and `HasRoots()` are false for every legacy call, so a tool that
+checks before asking takes its own fallback, exactly as for a modern client that declared nothing.
+Up to v0.13.0 they were forwarded: a legacy client that declared `elicitation` made such a tool ask,
+and the client got the refusal above instead of the fallback.
+
+The refusal remains for a tool that returns `input_required` without checking.
+`examples/tools/confirm.go` (`confirm_delete`) checks, so a legacy caller gets its "the client did
+not declare elicitation" error.
 
 ## Sessions
 
@@ -174,7 +185,8 @@ applies to modern requests only. Otherwise a `404` for, say, an unadvertised met
    Streamable-HTTP-era surface on `/mcp` comes back. A 2024-11-05 client works fine over stdio/UNIX,
    but not over HTTP.
 3. **MRTR tools are unusable for legacy clients** — visibly, by design (see above). A tool that asks
-   only when `HasElicitation()` and otherwise falls back still works for them.
+   only when `HasElicitation()` and otherwise falls back still works for them: the overlay hides
+   `elicitation`, `sampling` and `roots` from tools (v0.13.1), so that check is always false.
 4. **Modern content types** (`resource_link`, audio) **can reach a client on a revision that predates
    them.** Tool authors targeting a mixed client population should keep that in mind.
 5. Sessions don't survive a restart (see "Sessions" above).

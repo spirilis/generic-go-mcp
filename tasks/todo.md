@@ -728,3 +728,22 @@ sends one (the metadata advertises `scopes_supported`).
 - [x] `client_secret_expires_at: 0` whenever a secret is issued (RFC 7591 §3.2.1 requires it).
 - [x] Tests: Claude's registration body (fails on v0.10.0 with the production error), array scope, numeric scope,
       public vs confidential registration and /token client authentication.
+
+## v0.13.1: legacy clients' elicitation no longer reaches tools (2026-11-30)
+
+Found while planning onenote-mcp's delete confirmation: `compat` forwarded a legacy client's
+`roots`, `sampling` and `elicitation` to the inner server. A tool that asks only when
+`HasElicitation()` (the house rule) then asked a legacy client that declared elicitation, and the
+client got the MRTR refusal instead of the tool's fallback, contrary to LEGACY-COMPAT.md.
+
+- [x] `capabilitiesToMeta` forwards extensions (minus Tasks) only.
+- [x] Tests: `TestSessionCapabilitiesVisibleMidCall` rewritten (a probe tool sees no
+      elicitation/sampling/roots/tasks, and does see a custom extension);
+      `TestLegacyElicitationGetsToolFallback`; `TestDowngradeRefusesInputRequired` keeps the refusal
+      covered now that `confirm_delete` no longer reaches it. The first two fail without the fix.
+- [x] LEGACY-COMPAT.md, CLAUDE.md, README `go get` line; the skill's library-api.md and
+      dual-stack-compatibility.md.
+
+### Review
+- Behaviour change, legacy sessions only: a tool with a capability check now takes its fallback; a
+  tool without one still gets the refusal. Modern requests are untouched.
