@@ -33,3 +33,11 @@ type ServerCapabilities struct {
 	Completions *CompletionsCapability     `json:"completions,omitempty"`
 	Extensions  map[string]json.RawMessage `json:"extensions,omitempty"`
 }
+
+// addExtension declares one extension, keeping any already declared.
+func (c *ServerCapabilities) addExtension(id string, settings json.RawMessage) {
+	if c.Extensions == nil {
+		c.Extensions = make(map[string]json.RawMessage)
+	}
+	c.Extensions[id] = settings
+}

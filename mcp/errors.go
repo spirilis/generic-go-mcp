@@ -65,12 +65,27 @@ func (s *Server) unsupportedProtocolVersionErrFor(requested string) *transport.R
 }
 
 // missingClientCapabilityErr builds the -32021 error returned when a request needs a
-// capability (e.g. elicitation, for MRTR) the client did not declare.
-func missingClientCapabilityErr(caps ...string) *transport.RPCError {
+// capability (e.g. elicitation, for MRTR) or an extension (e.g. tasks) the client did not
+// declare. data.requiredCapabilities is a ClientCapabilities object, as the 2026-07-28 schema
+// defines it: {"elicitation": {}} or {"extensions": {"io.modelcontextprotocol/tasks": {}}},
+// so a client can merge it straight into the capabilities it declares on a retry.
+func missingClientCapabilityErr(caps, extensions []string) *transport.RPCError {
+	required := make(map[string]interface{}, len(caps)+1)
+	for _, c := range caps {
+		required[c] = map[string]interface{}{}
+	}
+	if len(extensions) > 0 {
+		ext := make(map[string]interface{}, len(extensions))
+		for _, id := range extensions {
+			ext[id] = map[string]interface{}{}
+		}
+		required["extensions"] = ext
+	}
+	names := append(append([]string{}, caps...), extensions...)
 	return &transport.RPCError{
 		Code:    transport.MissingRequiredClientCapability,
-		Message: "Missing required client capability: " + strings.Join(caps, ", "),
-		Data:    map[string]interface{}{"requiredCapabilities": caps},
+		Message: "Missing required client capability: " + strings.Join(names, ", "),
+		Data:    map[string]interface{}{"requiredCapabilities": required},
 	}
 }
 
@@ -99,9 +114,11 @@ func (s *Server) legacyInitializeError() *transport.RPCError {
 // send an inputRequests entry (e.g. elicitation/create) the client never declared support
 // for. handleToolsCall translates it into missingClientCapabilityErr.
 type MissingCapabilityError struct {
-	Capabilities []string
+	Capabilities []string // top-level client capability names, e.g. "elicitation"
+	Extensions   []string // extension identifiers, e.g. TasksExtensionID
 }
 
 func (e *MissingCapabilityError) Error() string {
-	return "missing required client capability: " + strings.Join(e.Capabilities, ", ")
+	names := append(append([]string{}, e.Capabilities...), e.Extensions...)
+	return "missing required client capability: " + strings.Join(names, ", ")
 }

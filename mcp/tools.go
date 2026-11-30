@@ -42,6 +42,11 @@ type Tool struct {
 	Annotations  *ToolAnnotations       `json:"annotations,omitempty"`
 	Icons        []Icon                 `json:"icons,omitempty"`
 	Meta         map[string]interface{} `json:"_meta,omitempty"`
+
+	// Task lets a call run as a task (the io.modelcontextprotocol/tasks extension) when the
+	// server has ServerConfig.Tasks and the request declares the extension. Every other call
+	// runs blocking, as before. Never serialised: 2026-07-28 has no per-tool declaration.
+	Task *TaskOptions `json:"-"`
 }
 
 // ToolRequest carries everything a ToolFunction needs about the call in progress.
@@ -53,8 +58,12 @@ type ToolRequest struct {
 	InputResponses     InputResponses
 	RequestState       string
 
-	ctx    context.Context
-	server *Server
+	// Continuation is "" on a first call. When the library calls a tool back after an ask
+	// made with NeedInputThen, it is the hook named there, and InputResponses holds the
+	// answers to that ask. See NeedInputThen and WithHooks.
+	Continuation string
+	// State is the JSON state NeedInputThen saved for Continuation. Read it with BindState.
+	State json.RawMessage
 }
 
 // BindArguments unmarshals the call's raw arguments into v.
@@ -85,16 +94,18 @@ func (r *ToolRequest) ElicitResponse(key string) (*ElicitResult, bool) {
 // NeedInput returns an InputRequiredResult (Multi Round-Trip Requests) asking the client
 // to fulfill reqs. The framework signs a requestState the client must echo back
 // unmodified on its retry of this same call; ToolRequest.RequestState/ElicitResponse read
-// it back on that retry. Returns a *MissingCapabilityError if reqs includes a method the
-// caller's declared ClientCapabilities does not cover — servers MUST NOT send an
-// inputRequests entry the client hasn't declared support for.
+// it back on that retry, which runs the tool again from the top. To resume in a hook
+// instead, with state of the tool's own, use NeedInputThen.
+//
+// Returns a *MissingCapabilityError if reqs includes a method the caller's declared
+// ClientCapabilities does not cover — servers MUST NOT send an inputRequests entry the
+// client hasn't declared support for. reqs must hold 1 to MaxInputRequests entries.
 func (r *ToolRequest) NeedInput(reqs InputRequests) (Result, error) {
-	if missing := missingCapabilitiesFor(reqs, r.ClientCapabilities); len(missing) > 0 {
-		return nil, &MissingCapabilityError{Capabilities: missing}
+	res, err := r.ask(reqs)
+	if err != nil {
+		return nil, err
 	}
-	principal := r.server.config.PrincipalFromContext(r.ctx)
-	state := r.server.signRequestState(principal, r.Name, r.Arguments)
-	return newInputRequiredResult(reqs, state), nil
+	return res, nil
 }
 
 // ToolFunction is the implementation of a tool. A non-nil error is a protocol-level
@@ -127,6 +138,9 @@ type ToolRegistry struct {
 	functions map[string]ToolFunction
 	gates     map[string][]string // tool name -> roles of which the caller needs one; absent = ungated
 	onChange  func()
+	// onUnregister is told when Unregister removes a tool (not when Register replaces one),
+	// so the Server can cancel that tool's unfinished tasks.
+	onUnregister func(name string)
 }
 
 // ToolOption configures one tool at registration (RegisterWithOptions). See RequireRoles.
@@ -209,7 +223,11 @@ func (r *ToolRegistry) Unregister(name string) bool {
 	r.mu.Lock()
 	removed := r.removeLocked(name)
 	notify := r.onChange
+	gone := r.onUnregister
 	r.mu.Unlock()
+	if removed && gone != nil {
+		gone(name)
+	}
 	if removed && notify != nil {
 		notify()
 	}
@@ -423,11 +441,14 @@ func (s *Server) handleToolsCall(ctx context.Context, meta *RequestMeta, params 
 	if len(p.InputResponses) > 0 && p.RequestState == "" {
 		return nil, invalidParamsErr("invalid requestState: inputResponses require the requestState of the request that asked for them")
 	}
+	principal := s.config.PrincipalFromContext(ctx)
+	var resumed *requestStatePayload
 	if p.RequestState != "" {
-		principal := s.config.PrincipalFromContext(ctx)
-		if err := s.verifyRequestState(p.RequestState, principal, p.Name, p.Arguments); err != nil {
+		payload, err := s.verifyRequestState(p.RequestState, principal, p.Name, p.Arguments)
+		if err != nil {
 			return nil, invalidParamsErr("invalid requestState: %v", err)
 		}
+		resumed = payload
 	}
 
 	req := &ToolRequest{
@@ -437,21 +458,63 @@ func (s *Server) handleToolsCall(ctx context.Context, meta *RequestMeta, params 
 		ClientCapabilities: meta.ClientCapabilities,
 		InputResponses:     p.InputResponses,
 		RequestState:       p.RequestState,
-		ctx:                ctx,
-		server:             s,
+	}
+	if resumed != nil {
+		req.Continuation = resumed.Continuation
+		req.State = resumed.State
+	}
+
+	// A task-capable tool, called by a client that declared the tasks extension, may become a
+	// task. Every other call runs blocking, and so does one the task manager hands back: the
+	// server is closing, a task cap is reached, or the call carries more than a task may hold.
+	commit := func() *transport.RPCError {
+		if err := s.consumeContinuation(resumed); err != nil {
+			return invalidParamsErr("invalid requestState: %v", err)
+		}
+		return nil
+	}
+	if s.tasks != nil && tool.Task != nil && meta.ClientCapabilities.HasExtension(TasksExtensionID) {
+		if result, rerr, handled := s.tasks.start(ctx, tool, req, principal, allowed, commit); handled {
+			return result, rerr
+		}
+	}
+	if rerr := commit(); rerr != nil {
+		return nil, rerr
 	}
 
 	result, err := s.registry.call(ctx, req, allowed)
-	if err != nil {
-		if mc, ok := err.(*MissingCapabilityError); ok {
-			return nil, missingClientCapabilityErr(mc.Capabilities...)
-		}
-		if errors.Is(err, errToolNotFound) {
-			// Unregistered (or re-registered behind a gate) concurrently, after the lookup
-			// above succeeded. Report it the same way as a name that was never registered.
-			return nil, invalidParamsErr("Unknown tool: %s", p.Name)
-		}
-		return nil, internalErr(err)
+	if err == nil && isNilResult(result) {
+		// Including a nil pointer inside the interface, which would panic in the router.
+		err = fmt.Errorf("tool %q returned no result", p.Name)
 	}
+	if err != nil {
+		return nil, s.toolCallErr(p.Name, err)
+	}
+	s.signInputRequired(result, principal, p.Name, p.Arguments)
 	return result, nil
+}
+
+// toolCallErr maps a ToolFunction's Go error to the JSON-RPC error tools/call answers with.
+func (s *Server) toolCallErr(name string, err error) *transport.RPCError {
+	var mc *MissingCapabilityError
+	if errors.As(err, &mc) {
+		return missingClientCapabilityErr(mc.Capabilities, mc.Extensions)
+	}
+	if errors.Is(err, errToolNotFound) {
+		// Unregistered (or re-registered behind a gate) concurrently, after the lookup
+		// above succeeded. Report it the same way as a name that was never registered.
+		return invalidParamsErr("Unknown tool: %s", name)
+	}
+	return internalErr(err)
+}
+
+// signInputRequired signs the requestState of an input_required result on its way to the
+// client, carrying any continuation inside it. Signing here rather than in NeedInput keeps a
+// ToolRequest free of server state, so a tool can be unit-tested with a bare literal.
+func (s *Server) signInputRequired(result Result, principal, name string, arguments json.RawMessage) {
+	ir, ok := result.(*InputRequiredResult)
+	if !ok || ir.RequestState != "" {
+		return
+	}
+	ir.RequestState = s.signRequestState(principal, name, arguments, ir.Continuation, ir.State)
 }

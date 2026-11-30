@@ -4,8 +4,11 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"runtime/debug"
 	"sync"
+	"sync/atomic"
 
 	"github.com/spirilis/generic-go-mcp/logging"
 )
@@ -96,6 +99,7 @@ func (s *streamTransport) serve(ctx context.Context, r io.Reader, w io.Writer) e
 			s.inflightMu.Unlock()
 		}
 
+		rw := &streamResponseWriter{t: s}
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
@@ -107,7 +111,10 @@ func (s *streamTransport) serve(ctx context.Context, r io.Reader, w io.Writer) e
 					s.inflightMu.Unlock()
 				}()
 			}
-			s.handler.HandleMessage(reqCtx, msg, &streamResponseWriter{t: s})
+			// Deferred last, so it runs first: the answer to a panicked request is on the
+			// stream before the request stops counting as in flight.
+			defer s.recoverHandler(req.ID, req.Method, rw)
+			s.handler.HandleMessage(reqCtx, msg, rw)
 		}()
 	}
 
@@ -142,6 +149,25 @@ func (s *streamTransport) handleCancelled(params json.RawMessage) {
 	}
 }
 
+// recoverHandler keeps a panic in a handler (a tool with a bug, most likely) from exiting the
+// process. Each request runs in a goroutine of this transport's own, so nothing above it
+// would recover: the HTTP transport has net/http for that, a byte stream has only this.
+//
+// An HTTP client sees its connection drop. A client on a byte stream sees nothing and would
+// wait for ever, so a request that has not been answered yet is answered here, with -32603.
+// The panic value and stack are logged and never sent: they name paths and internals.
+func (s *streamTransport) recoverHandler(id json.RawMessage, method string, rw *streamResponseWriter) {
+	p := recover()
+	if p == nil {
+		return
+	}
+	logging.Error("request handler panicked", "transport", s.name, "method", method, "panic", fmt.Sprint(p), "stack", string(debug.Stack()))
+	if len(id) == 0 || rw.answered.Load() {
+		return // a notification has no answer, and an answered request must not get a second
+	}
+	_ = rw.WriteMessage(NewErrorResponse(id, &RPCError{Code: InternalError, Message: "Internal error"}))
+}
+
 func (s *streamTransport) writeLine(data []byte) error {
 	if data == nil {
 		return nil
@@ -159,6 +185,9 @@ func (s *streamTransport) writeLine(data []byte) error {
 // on the shared stream, serialized against every other concurrent request's output.
 type streamResponseWriter struct {
 	t *streamTransport
+	// answered is set once the request's final response has been handed to the stream, so a
+	// handler that panics afterwards is not answered a second time.
+	answered atomic.Bool
 }
 
 func (w *streamResponseWriter) WriteNotification(method string, params interface{}) error {
@@ -174,5 +203,9 @@ func (w *streamResponseWriter) WriteNotification(method string, params interface
 }
 
 func (w *streamResponseWriter) WriteMessage(data []byte) error {
+	if data == nil {
+		return nil // nothing to send, so the request is not answered
+	}
+	w.answered.Store(true)
 	return w.t.writeLine(data)
 }

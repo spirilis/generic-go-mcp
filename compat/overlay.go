@@ -223,6 +223,12 @@ func (o *Overlay) buildInitializeResult(negotiated string, discoverResp []byte) 
 	_ = json.Unmarshal(discoverResp, &env)
 
 	caps := env.Result.Capabilities
+	// Legacy clients never get tasks (capabilitiesToMeta strips the extension from what they
+	// send), so the handshake must not offer it either.
+	delete(caps.Extensions, mcp.TasksExtensionID)
+	if len(caps.Extensions) == 0 {
+		caps.Extensions = nil
+	}
 	if caps.Resources != nil {
 		// The native server never sets Subscribe, but say so explicitly rather than
 		// rely on that: promising a capability this overlay does not serve
@@ -331,7 +337,18 @@ func capabilitiesToMeta(caps *mcp.ClientCapabilities) map[string]interface{} {
 		out["elicitation"] = caps.Elicitation
 	}
 	if caps.Extensions != nil {
-		out["extensions"] = caps.Extensions
+		ext := make(map[string]json.RawMessage, len(caps.Extensions))
+		for id, settings := range caps.Extensions {
+			// A legacy client cannot follow a task handle: 2025-11-25 Tasks is a different
+			// protocol, and downgradeResult knows nothing of resultType "task". Never forward
+			// the 2026-07-28 tasks extension, so every legacy call to a task-capable tool runs
+			// blocking.
+			if id == mcp.TasksExtensionID {
+				continue
+			}
+			ext[id] = settings
+		}
+		out["extensions"] = ext
 	}
 	return out
 }

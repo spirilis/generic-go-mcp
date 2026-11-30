@@ -173,7 +173,8 @@ applies to modern requests only. Otherwise a `404` for, say, an unadvertised met
    `event: endpoint` frame, and `Last-Event-ID` resumability are out of scope — only the
    Streamable-HTTP-era surface on `/mcp` comes back. A 2024-11-05 client works fine over stdio/UNIX,
    but not over HTTP.
-3. **MRTR tools are unusable for legacy clients** — visibly, by design (see above).
+3. **MRTR tools are unusable for legacy clients** — visibly, by design (see above). A tool that asks
+   only when `HasElicitation()` and otherwise falls back still works for them.
 4. **Modern content types** (`resource_link`, audio) **can reach a client on a revision that predates
    them.** Tool authors targeting a mixed client population should keep that in mind.
 5. Sessions don't survive a restart (see "Sessions" above).
@@ -194,6 +195,12 @@ applies to modern requests only. Otherwise a `404` for, say, an unadvertised met
    suite agrees: it skips its cache-attribute checks for a 2025-11-25 client and passes the rest
    against this overlay. A server that never sets `ServerConfig.Skills` exposes none of this in
    either era.
+
+8. **Legacy clients never get Tasks.** The 2026-07-28 Tasks extension
+   (`io.modelcontextprotocol/tasks`) is not the 2025-11-25 core Tasks, and nothing translates
+   between them. The overlay leaves it out of the `initialize` capabilities and strips it from
+   whatever capabilities a legacy client declares. A task-capable tool therefore answers every
+   legacy call as a plain blocking call, and `tasks/*` answer `-32601`.
 
 **Nothing about the tools changes between eras.** Same registry, same schemas, same data, same auth.
 Only the envelope differs — "legacy mode" is not a degraded mode. That includes role gating: legacy

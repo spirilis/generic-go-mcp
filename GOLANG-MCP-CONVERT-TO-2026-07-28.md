@@ -445,7 +445,13 @@ Deliberately not implemented, to keep this migration bounded:
   (no final message), since there is currently no separate "server is shutting down" signal plumbed
   into `handleSubscriptionsListen`'s `ctx`.
 - **Extensions framework** (`ServerCapabilities.Extensions`/`ClientCapabilities.Extensions` exist as
-  passthrough fields, but no extension — Tasks, MCP Apps, EMA — is implemented).
+  passthrough fields, but no extension — Tasks, MCP Apps, EMA — is implemented). *Later rounds
+  added two:*
+  - the Skills extension;
+  - in v0.13.0, the Tasks extension (`io.modelcontextprotocol/tasks`), with continuation hooks over
+    MRTR.
+
+  See the README's "Long-running tools: MCP Tasks" and "Continuation hooks" sections.
 - **Authorization hardening** items from the changelog's "Minor changes" (RFC 9207 `iss` validation,
   `application_type` on Dynamic Client Registration, Client ID Metadata Documents replacing DCR) —
   the existing `auth/` package (RFC 9728 protected-resource metadata, GitHub OAuth, PKCE) is

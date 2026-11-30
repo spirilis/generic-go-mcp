@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -10,10 +11,10 @@ import (
 	"time"
 )
 
-// requestStateTTL bounds how long a signed requestState blob remains valid. Per the
-// spec's security guidance, servers SHOULD include a short expiry inside the
-// integrity-protected payload.
-const requestStateTTL = 5 * time.Minute
+// defaultRequestStateTTL bounds how long a signed requestState blob remains valid unless
+// ServerConfig.RequestStateTTL says otherwise. Per the spec's security guidance, servers
+// SHOULD include a short expiry inside the integrity-protected payload.
+const defaultRequestStateTTL = 5 * time.Minute
 
 // InputRequests is a map of server-assigned identifiers to server-to-client requests
 // (elicitation/create, sampling/createMessage, or roots/list), carried in an
@@ -64,14 +65,25 @@ func (e *ElicitResult) Accepted() bool {
 // information from the client before it can complete the request (Multi Round-Trip
 // Requests, MRTR). The client is expected to fulfill inputRequests and retry the
 // identical request (new JSON-RPC id) with inputResponses and requestState attached.
+//
+// Build one with ToolRequest.NeedInput or NeedInputThen. The router signs RequestState when
+// it sends the result, so a result built from a bare ToolRequest literal (a unit test, with no
+// Server behind it) is safe to inspect: Continuation and State show what the tool asked to
+// resume with.
 type InputRequiredResult struct {
 	BaseResult
 	InputRequests InputRequests `json:"inputRequests,omitempty"`
 	RequestState  string        `json:"requestState,omitempty"`
+
+	// Continuation is the hook NeedInputThen named ("" for NeedInput). It travels inside the
+	// signed requestState (or the task record), never as a field of its own on the wire.
+	Continuation string `json:"-"`
+	// State is the JSON state NeedInputThen saved, returned to the hook as ToolRequest.State.
+	State json.RawMessage `json:"-"`
 }
 
-func newInputRequiredResult(reqs InputRequests, state string) *InputRequiredResult {
-	r := &InputRequiredResult{InputRequests: reqs, RequestState: state}
+func newInputRequiredResult(reqs InputRequests) *InputRequiredResult {
+	r := &InputRequiredResult{InputRequests: reqs}
 	r.BaseResult.ResultType = ResultTypeInputRequired
 	return r
 }
@@ -79,10 +91,18 @@ func newInputRequiredResult(reqs InputRequests, state string) *InputRequiredResu
 // requestStatePayload is the signed content of a requestState blob: the caller identity
 // it was issued to, an expiry, and a digest binding it to the exact tool call it was
 // issued for, so it cannot be replayed against a different call or a different caller.
+//
+// A continuation (NeedInputThen) adds the hook to resume with, the state saved for it and a
+// nonce. The nonce makes a continuation single-use: a hook usually acts (deletes, spends,
+// sends), and a replayed answer must not act twice. Blobs without a hook keep their old shape
+// and their old, replayable-within-TTL behaviour.
 type requestStatePayload struct {
-	Principal string `json:"p"`
-	Expiry    int64  `json:"exp"`
-	Digest    string `json:"d"`
+	Principal    string          `json:"p"`
+	Expiry       int64           `json:"exp"`
+	Digest       string          `json:"d"`
+	Continuation string          `json:"c,omitempty"`
+	State        json.RawMessage `json:"s,omitempty"`
+	Nonce        string          `json:"n,omitempty"`
 }
 
 func digestMethodArgs(name string, arguments json.RawMessage) string {
@@ -94,12 +114,18 @@ func digestMethodArgs(name string, arguments json.RawMessage) string {
 }
 
 // signRequestState signs an opaque requestState blob for a call to tool name with
-// arguments, bound to principal and expiring after requestStateTTL.
-func (s *Server) signRequestState(principal, name string, arguments json.RawMessage) string {
+// arguments, bound to principal and expiring after the server's requestState TTL. A non-empty
+// continuation (with its state) is carried inside the signed payload with a fresh nonce.
+func (s *Server) signRequestState(principal, name string, arguments json.RawMessage, continuation string, state json.RawMessage) string {
 	payload := requestStatePayload{
 		Principal: principal,
-		Expiry:    time.Now().Add(requestStateTTL).Unix(),
+		Expiry:    time.Now().Add(s.requestStateTTL()).Unix(),
 		Digest:    digestMethodArgs(name, arguments),
+	}
+	if continuation != "" {
+		payload.Continuation = continuation
+		payload.State = state
+		payload.Nonce = newNonce()
 	}
 	body, _ := json.Marshal(payload)
 	mac := hmac.New(sha256.New, s.config.RequestStateKey)
@@ -112,40 +138,77 @@ func (s *Server) signRequestState(principal, name string, arguments json.RawMess
 // expiry, calling principal, and that it was issued for this exact tool call.
 // requestState is attacker-controlled (it passes through the client), so every check
 // here matters — a tampered, expired, cross-principal, or cross-request blob is
-// rejected rather than trusted.
-func (s *Server) verifyRequestState(state, principal, name string, arguments json.RawMessage) error {
+// rejected rather than trusted. A blob carrying a continuation is also single-use; its nonce
+// is spent by consumeContinuation, once the call is sure to run.
+func (s *Server) verifyRequestState(state, principal, name string, arguments json.RawMessage) (*requestStatePayload, error) {
 	parts := strings.SplitN(state, ".", 2)
 	if len(parts) != 2 {
-		return fmt.Errorf("malformed requestState")
+		return nil, fmt.Errorf("malformed requestState")
 	}
 	body, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return fmt.Errorf("malformed requestState")
+		return nil, fmt.Errorf("malformed requestState")
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return fmt.Errorf("malformed requestState")
+		return nil, fmt.Errorf("malformed requestState")
 	}
 	mac := hmac.New(sha256.New, s.config.RequestStateKey)
 	mac.Write(body)
 	expected := mac.Sum(nil)
 	if !hmac.Equal(sig, expected) {
-		return fmt.Errorf("requestState signature invalid")
+		return nil, fmt.Errorf("requestState signature invalid")
 	}
 	var payload requestStatePayload
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return fmt.Errorf("malformed requestState")
+		return nil, fmt.Errorf("malformed requestState")
 	}
 	if time.Now().Unix() > payload.Expiry {
-		return fmt.Errorf("requestState expired")
+		return nil, fmt.Errorf("requestState expired")
 	}
 	if payload.Principal != principal {
-		return fmt.Errorf("requestState principal mismatch")
+		return nil, fmt.Errorf("requestState principal mismatch")
 	}
 	if payload.Digest != digestMethodArgs(name, arguments) {
-		return fmt.Errorf("requestState does not match the originating request")
+		return nil, fmt.Errorf("requestState does not match the originating request")
+	}
+	if payload.Continuation != "" && payload.Nonce == "" {
+		return nil, fmt.Errorf("malformed requestState")
+	}
+	return &payload, nil
+}
+
+// consumeContinuation spends a verified continuation's nonce, refusing one already used. It
+// runs only when the call is about to run: a call refused for another reason first must leave
+// the caller's requestState good for a retry.
+func (s *Server) consumeContinuation(p *requestStatePayload) error {
+	if p == nil || p.Continuation == "" {
+		return nil
+	}
+	fresh, err := s.nonces.consume(p.Nonce, time.Unix(p.Expiry, 0))
+	if err != nil {
+		return fmt.Errorf("requestState could not be checked")
+	}
+	if !fresh {
+		return fmt.Errorf("requestState already used")
 	}
 	return nil
+}
+
+// requestStateTTL is how long a requestState stays valid: ServerConfig.RequestStateTTL, or
+// five minutes.
+func (s *Server) requestStateTTL() time.Duration {
+	if s.config.RequestStateTTL > 0 {
+		return s.config.RequestStateTTL
+	}
+	return defaultRequestStateTTL
+}
+
+// newNonce returns 16 random bytes, base64url: a continuation's single-use marker.
+func newNonce() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
 }
 
 // missingCapabilities scans reqs for any server-to-client method the caller's declared

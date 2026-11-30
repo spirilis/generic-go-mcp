@@ -46,6 +46,17 @@ func (c *ClientCapabilities) HasElicitation() bool {
 	return c != nil && c.Elicitation != nil
 }
 
+// HasExtension reports whether the client declared the extension id (such as
+// TasksExtensionID) on this request. Extensions, like every capability in 2026-07-28, are
+// declared per request.
+func (c *ClientCapabilities) HasExtension(id string) bool {
+	if c == nil || c.Extensions == nil {
+		return false
+	}
+	_, ok := c.Extensions[id]
+	return ok
+}
+
 // HasSampling reports whether the client declared support for sampling on this request.
 func (c *ClientCapabilities) HasSampling() bool {
 	return c != nil && c.Sampling != nil

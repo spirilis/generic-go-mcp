@@ -140,6 +140,9 @@ Handles JSON-RPC 2.0 message parsing, validation, and routing. Manages tool defi
 - Resource templates: RFC 6570 compilation and URI-to-variable matching (`mcp/templates.go`), which
   is hand-rolled rather than taken from a library so `mcp` stays pure standard library
 - Optional completion provider plumbing (`mcp/completion.go`)
+- Continuation hooks over MRTR (`mcp/continuation.go`) and the opt-in MCP Tasks extension
+  (`mcp/tasks.go`, `mcp/taskstore.go`, `mcp/taskstore_bolt.go`). The bbolt task store is why `mcp`
+  imports `go.etcd.io/bbolt`
 
 ### Legacy Compatibility Overlay (`compat/`)
 Optional: serves MCP protocol revisions 2025-11-25 and earlier (the connection-scoped, `initialize`
@@ -198,6 +201,10 @@ Enables MCP servers to support stdio, UNIX domain sockets, and Streamable HTTP w
 protocol logic. Implementations:
 - `StdioTransport` / `UnixTransport` - newline-delimited JSON-RPC over stdin/stdout or a UNIX socket,
   sharing a common framing (`transport/stream.go`) that dispatches each message concurrently.
+  Each message runs in a goroutine of that file's own, so it recovers there
+  (`recoverHandler`): a panicking tool must not exit a stdio or UNIX server, and the request
+  is answered `-32603`, because a client on a byte stream sees no connection drop and would
+  wait for ever. HTTP relies on net/http's recover, where the client's connection ends.
   `StdioTransport` serves arbitrary streams via `NewStdioTransportWithStreams(in, out)` (nil means
   the process default), which is what makes the stdio path testable with `io.Pipe`; its `Done()`
   closes when the input reaches EOF and `Err()` then says whether that was clean. Its `Stop()`
@@ -349,6 +356,20 @@ no longer send their own JSON-RPC requests to the client; instead they return `r
 See `mcp.ToolRequest.NeedInput` / `ElicitResponse` (`mcp/tools.go`, `mcp/mrtr.go`) and
 `examples/tools/confirm.go` for the Go side of this exchange.
 
+### `slow_report(steps, step_ms)`
+Reference implementation of a **long-running tool that works for every client**
+(`examples/tools/slow_report.go`). It runs `steps` timed steps, calling `mcp.SetTaskStatus` at each,
+then asks "include the raw samples?" with `req.NeedInputThen("format", state, ...)`. The `format`
+hook (`SlowReportHooks`, folded in with `mcp.WithHooks`) builds the answer from the saved state.
+- A client that declares the tasks extension gets a task handle after 2s (`Tool.Task.PromoteAfter`).
+  It polls `tasks/get` and answers the question through `tasks/update`.
+- A client without Tasks gets a plain blocking call, with the question as an MRTR round trip.
+- A client without elicitation is never asked.
+
+In every case the slow phase runs once. The example server enables Tasks in every mode
+(`-task-store` names a bbolt file; the default is memory) and calls `server.Close` after the
+transport stops.
+
 ### Resource Templates
 
 `examples/go-mcp/main.go`'s UNIX-socket mode registers `mcp+unix:///env/{name}` as a resource
@@ -438,6 +459,131 @@ none is invented here.
 See `mcp/skills.go` (types, registry, loader, handlers), `DirectoryChildren` and `mutateBatch` in
 `mcp/resources.go`, and the `Skills` / `SkillsDirectoryRead` fields on `ServerConfig`.
 
+### MCP Tasks (`io.modelcontextprotocol/tasks`, SEP-2663) and continuation hooks
+
+**What it is.** In the 2026-07-28 Tasks extension the server decides per call whether a
+`tools/call` becomes a task, and only when that request's `clientCapabilities.extensions` declares
+it. The flow:
+- The server answers with a flat `CreateTaskResult` (`resultType: "task"`).
+- The client polls `tasks/get` and answers mid-task questions with `tasks/update`
+  (`inputRequests`/`inputResponses`, MRTR-shaped).
+- It stops a task with `tasks/cancel`.
+
+There is no `task` request param, no per-tool declaration on the wire, and no `tasks/list` or
+`tasks/result`. Those were 2025-11-25 core Tasks, which is not implemented.
+
+**Rules the code must never soften:**
+1. **Blocking mode is the baseline.** A request that does not declare the extension takes the
+   pre-Tasks path exactly. No `tools/call` ever answers `-32021` for a missing tasks extension, and
+   no option makes Tasks required. Many clients (kagent agents, `claude -p`, everything through
+   `compat`) never declare it.
+2. **`ServerConfig.Tasks == nil` changes nothing:** no capability, and `-32601` for `tasks/*`.
+3. **A continuation re-enters the *registered* function** with `req.Continuation` set, never a
+   separately registered hook. Applications wrap every handler at `Register` time (quotas, audit
+   logs, deadlines), and a hook must not bypass that. `WithHooks` is a pure combinator for the
+   same reason.
+4. **Task logs carry id, tool, status, duration and principal only:** never arguments, state or
+   results. The id is an 8-character prefix: a task id is a bearer token. That holds for error
+   text too, since errors are logged (the `Mcp-Name` mismatch error for `tasks/*` names no value).
+5. **A task cap is never a refusal.** Over `MaxPerCaller` or `MaxActive`, and for a call carrying
+   more than `MaxInputBytes`, `start` hands the call back and it runs blocking. Abandoned tasks
+   hold slots for hours (clients do not cancel what they abandon), and a refusal would lock a
+   caller out of the tool for that long.
+6. **Nothing a tool does may take the process down from a task's goroutine**, which has no HTTP
+   server above it to recover. `callTool` recovers the tool; `encode` recovers result encoding and
+   runs before the lock; `execute` recovers everything after. A nil result, typed nil included,
+   is an error in both modes (`isNilResult`). The same holds off the task path: the stream
+   transport recovers its per-request goroutine, and the router answers `-32603` for a result
+   that does not encode (a NaN in `structuredContent`) instead of writing nothing.
+7. **Every task run is bounded.** Its context ends when the tool returns, and at `MaxRunTime`.
+   Never start a run on a context with no deadline: `newRun` is the only place that makes one.
+8. **The manager never keeps or mutates a value the tool owns.** It copies the `InputRequests` of
+   an ask (`askLocked`); answered keys are deleted from the copy.
+
+**Key behaviors.**
+- **Promotion and handoff.** A tool opts in on its definition (`Tool.Task`, `json:"-"`).
+  - The call runs in a goroutine on `context.WithoutCancel(reqCtx)` with a deadline of its own
+    (`newRun`: `MaxRunTime`, 1h by default), and the handler waits `PromoteAfter`.
+  - It returns the result inline if it finishes in time, an inline MRTR `input_required` if the
+    tool asks in time, and otherwise persists the record and returns `CreateTaskResult`.
+  - The handoff is guarded by `taskRun.mu`. Lock order is `taskRun.mu` → `taskManager.mu` →
+    `taskCtx.mu` or the tool registry's lock.
+  - A call is not promoted when its request context is already done, or when `Unregister`
+    removed its tool meanwhile (`taskRun.revoked`): it is cancelled and answers "Unknown tool".
+- **Context helpers.** `InTask(ctx)` is true from the tool's first line for a promotable call.
+  `SetTaskStatus(ctx, msg)` feeds `statusMessage`.
+- **Outcomes.**
+  - An `isError` result is `completed`. A Go error is `failed`, and so are a panic, a nil
+    result, a result that cannot be encoded, and a run past `MaxRunTime` (`watch`/`expireRun`
+    fail the task at the deadline even when the tool ignores its context). `cancelled` comes from
+    `tasks/cancel`, from `Unregister`, or from an input timeout.
+  - `Unregister` cancels the tool's unfinished tasks and stops inline calls from being promoted.
+    It does not withdraw finished results: they stay collectable by their caller until
+    `Retention`. Re-`Register` cancels nothing, and the continuation runs the new function.
+  - Input keys are unique for a task's lifetime: a re-asked key fails the task.
+- **Resuming input.** `tasks/update` resumes once every outstanding key is answered. It calls the
+  hook with this ask's answers and the saved state; a plain `NeedInput` tool is instead re-run with
+  every answer so far, including the answers an MRTR retry arrived with before it was promoted.
+  The resumed call's context, `Meta` and `ClientCapabilities` come from the `tasks/update`
+  request.
+- **Limits.**
+  - Caps count live goroutines plus tasks waiting for input. A cancelled tool that ignores its
+    context keeps its slot. Over a cap the call runs blocking (rule 5).
+  - `MaxInputBytes` (1 MiB) bounds the arguments plus answers an unfinished task holds.
+  - The state cap is 8 KiB, and an ask holds at most 16 keys, in both modes. A task also asks at
+    most 16 keys in all: Claude Code ignores keys beyond 16, so a 17th fails the task at once
+    rather than waiting.
+  - `MaxFinishedBytes` (64 MiB) bounds finished tasks, oldest dropped first; the caps bound only
+    unfinished ones.
+  - A failure the library causes (restart, shutdown, oversized result, overtime, a lost outcome)
+    puts its actionable sentence in `error.message`, which is what Claude Code hands the model.
+  - A running task is stored without its arguments.
+  - **The sweep runs on a `time.AfterFunc` timer**, armed only while something can expire and
+    stopped by `Close`. There is no standing goroutine, and expiry does not wait for traffic.
+    It deletes by id from the manager's index (`deleteAll`); the store is scanned only at open.
+  - **A finished record the store refuses** (a full volume) is kept in `unsaved`, so the client
+    still gets its result. A stored record that is not terminal and not active reads `failed`
+    ("lost"), never `working`.
+- **MRTR hooks.** A hook asked for outside a task rides the signed `requestState` (`c`, `s`, `n`).
+  Its nonce makes it single-use and is spent only once the call is sure to run.
+- **Stores.**
+  - **Memory**, the default: nothing touches disk.
+  - **`StorePath`**, the library's own bbolt file. It keeps finished tasks, tasks waiting for input
+    (which resume after a restart), nonces, and the signing key when none is configured. A record
+    left `working` reads `failed` after a restart. The file is compacted at open.
+  - **An unopenable store turns Tasks off, logged and reported by `Server.TasksError()`**, and every
+    tool still works blocking.
+- **Shutdown.** `Server.Close(ctx)` stops taking tasks, cancels and waits, fails what is still
+  running, and closes the store.
+- **Compat** strips the extension from the legacy handshake and from forwarded capabilities.
+- **Deployment.** Task state lives in one process, so deploy a single replica.
+
+Not implemented: `notifications/tasks` and `taskIds` on `subscriptions/listen` (optional; Claude
+Code polls; the listen acknowledgment already omits `taskIds`), and URL-mode elicitation helpers.
+
+**Acceptance test for any change here:** the conformance suite's `tasks-*`,
+`input-required-result-*` and `server-stateless` scenarios against `examples/conformance`. That
+server serves the fixture tools those scenarios call by name; it has no auth and no compat.
+
+```bash
+go build -o /tmp/conf ./examples/conformance && /tmp/conf -port 3001 &
+for s in tasks-lifecycle tasks-capability-negotiation tasks-wire-fields tasks-request-state-removal \
+         tasks-mrtr-input tasks-request-headers tasks-dispatch-and-envelope tasks-mrtr-composition; do
+  npx @modelcontextprotocol/conformance@alpha server --url http://127.0.0.1:3001/mcp --scenario $s --force
+done
+```
+
+As of 0.2.0-alpha.12 (2026-11-30), all of these pass, as do `server-stateless` (29/29) and every
+`input-required-result-*` scenario but three. The expected exceptions:
+- **`tasks-required-task-error` fails by design.** It wants a "task-required" tool that refuses
+  blocking clients, and rule 1 above forbids one.
+- **`tasks-status-notifications`** is skipped by the suite itself.
+- **`input-required-result-non-tool-request`** fails: there are no prompts.
+- **Two MRTR warnings** (`missing-input-response`, `ignore-extra-params`) come from the v0.12.0 rule
+  that refuses `inputResponses` without a `requestState`.
+
+See `mcp/tasks.go`, `mcp/continuation.go`, `mcp/taskstore*.go`, `examples/tools/slow_report.go`.
+
 ## Project Structure
 
 ```
@@ -451,7 +597,8 @@ generic-go-mcp/
 ├── examples/             # Example implementations
 │   ├── go-mcp/           # Example MCP server application
 │   │   └── skills/       # Embedded demonstration skill (Skills extension, every mode)
-│   └── tools/            # Reference tool implementations (date, fortune, confirm_delete/MRTR)
+│   ├── conformance/      # Fixture server for the conformance suite's tasks/MRTR scenarios (test-only)
+│   └── tools/            # Reference tools (date, fortune, confirm_delete/MRTR, slow_report/Tasks)
 ├── CLAUDE.md             # This file
 └── go.mod                # Go module definition
 ```

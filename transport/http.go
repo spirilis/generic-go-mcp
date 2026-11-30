@@ -242,11 +242,13 @@ func (t *HTTPTransport) mcpHandler() http.Handler {
 // own mux (AuthProvider.RegisterRoutes). Do not also call Start.
 //
 // The embedder's http.Server must not cut long-lived responses: a subscriptions/listen
-// response and a legacy GET stream are SSE streams that stay open. Leave WriteTimeout unset,
-// and either leave ReadTimeout unset or clear the read deadline once the request body has
-// been read — net/http cancels the request context when an expired read deadline interrupts
-// its background read. The ResponseWriter passed in should implement http.Flusher (directly
-// or by forwarding), or SSE events are not flushed as they are written.
+// response and a legacy GET stream are SSE streams that stay open, and a blocking tools/call
+// may run for minutes. Leave WriteTimeout unset. ReadTimeout is safe: this handler reads the
+// whole request body before dispatching, and net/http clears the read deadline when it starts
+// its background read at the end of the body, so the deadline never cancels a request
+// context (TestLongBlockingCallOutlivesReadTimeout). The ResponseWriter passed in should
+// implement http.Flusher (directly or by forwarding), or SSE events are not flushed as they
+// are written.
 func (t *HTTPTransport) Handler(handler MessageHandler) http.Handler {
 	t.handler = handler
 	return t.mcpHandler()
@@ -502,14 +504,15 @@ func (t *HTTPTransport) setCORSHeaders(w http.ResponseWriter, r *http.Request, o
 // the body, without the transport package needing to know about MCP-level types (which
 // live in the mcp package, itself a consumer of this one).
 type reqParamsPeek struct {
-	Name string                     `json:"name"`
-	URI  string                     `json:"uri"`
-	Meta map[string]json.RawMessage `json:"_meta"`
+	Name   string                     `json:"name"`
+	URI    string                     `json:"uri"`
+	TaskID string                     `json:"taskId"`
+	Meta   map[string]json.RawMessage `json:"_meta"`
 }
 
 // validateHeaders enforces the Streamable HTTP requirement that MCP-Protocol-Version,
-// Mcp-Method, and (for tools/call, resources/read, prompts/get) Mcp-Name are present and
-// match the request body. Callers MUST NOT invoke this for "initialize" requests, nor
+// Mcp-Method, and (for tools/call, resources/read, prompts/get, and the tasks extension's
+// tasks/get, tasks/update, tasks/cancel) Mcp-Name are present and match the request body. Callers MUST NOT invoke this for "initialize" requests, nor
 // (when a compatibility layer is enabled) for any other request a legacy client sent:
 // those revisions predate these headers entirely, and the caller is expected to let such
 // requests through to the handler's own diagnostic (or the compatibility layer) instead
@@ -547,10 +550,17 @@ func (t *HTTPTransport) validateHeaders(r *http.Request, req JSONRPCRequest) err
 			return fmt.Errorf("invalid %s header encoding: %w", NameHeader, err)
 		}
 		bodyName := pp.Name
-		if bodyName == "" {
+		switch {
+		case strings.HasPrefix(req.Method, "tasks/"):
+			bodyName = pp.TaskID
+		case bodyName == "":
 			bodyName = pp.URI
 		}
 		if decoded != bodyName {
+			if strings.HasPrefix(req.Method, "tasks/") {
+				// A task id is a bearer token: this error is logged, so name the fields only.
+				return fmt.Errorf("%s header does not match body taskId", NameHeader)
+			}
 			return fmt.Errorf("%s header %q does not match body value %q", NameHeader, decoded, bodyName)
 		}
 	}
@@ -569,7 +579,8 @@ func isLegacyRequest(req JSONRPCRequest) bool {
 
 func requiresNameHeader(method string) bool {
 	switch method {
-	case "tools/call", "resources/read", "prompts/get":
+	case "tools/call", "resources/read", "prompts/get",
+		"tasks/get", "tasks/update", "tasks/cancel": // the tasks extension: Mcp-Name is params.taskId
 		return true
 	}
 	return false

@@ -185,6 +185,8 @@ func main() {
 	logFormat := flag.String("log-format", "", "Logging format")
 	legacyCompat := flag.Bool("legacy-compat", false,
 		"Serve MCP protocol revisions 2025-11-25 and earlier alongside 2026-07-28 (see the compat package)")
+	taskStore := flag.String("task-store", "",
+		"bbolt file for MCP Tasks, so finished tasks and tasks waiting for input survive a restart (default: in memory)")
 	flag.Parse()
 
 	legacyCompatSet := false
@@ -254,6 +256,9 @@ func main() {
 	registry.Register(tools.GetDateToolDefinition(), tools.DateTool)
 	registry.Register(tools.GetFortuneToolDefinition(), tools.FortuneTool)
 	registry.RegisterWithOptions(tools.GetConfirmToolDefinition(), tools.ConfirmTool, mcp.RequireRoles("admin"))
+	// slow_report runs as a task for clients that declare the tasks extension, and blocking for
+	// every other client. WithHooks folds in the hook its question resumes with.
+	registry.Register(tools.GetSlowReportToolDefinition(), mcp.WithHooks(tools.SlowReportTool, tools.SlowReportHooks))
 
 	// Create resource registry
 	resourceRegistry := mcp.NewResourceRegistry()
@@ -293,6 +298,9 @@ func main() {
 		AdvertisedVersions:  advertisedVersions,
 		Skills:              skillRegistry,
 		SkillsDirectoryRead: true,
+		// The tasks extension. Only tools whose definition sets Task (slow_report) use it, and
+		// only for clients that declare it; Close below ends running tasks at shutdown.
+		Tasks: &mcp.TaskConfig{StorePath: *taskStore},
 	}
 	// Only HTTP runs the auth middleware, so only there does a request carry a principal.
 	// Setting RolesFromContext anywhere else would hide the gated tool from everyone; leaving
@@ -308,6 +316,12 @@ func main() {
 		}
 	}
 	server := mcp.NewServer(registry, resourceRegistry, serverCfg)
+	// A task store that cannot be opened turns Tasks off (tools then run blocking), and only
+	// this says so. Someone who named a file with -task-store asked for its durability.
+	if err := server.TasksError(); err != nil {
+		logging.Error("Cannot open the task store", "error", err)
+		os.Exit(1)
+	}
 
 	// Wrap in the legacy-compatibility overlay if enabled. handler is what actually gets
 	// passed to the transport; legacySessions (nil unless compat is enabled) is what
@@ -469,11 +483,17 @@ func main() {
 		logging.Info("Shutting down gracefully", "reason", "input closed")
 	}
 
-	// Graceful shutdown
+	// Graceful shutdown: the transport first (no new requests), then the server's tasks,
+	// within a bound that fits a container's termination grace period.
 	if err := trans.Stop(); err != nil {
 		logging.Error("Error stopping transport", "error", err)
 		os.Exit(1)
 	}
+	closeCtx, cancelClose := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := server.Close(closeCtx); err != nil {
+		logging.Error("Error closing the MCP server", "error", err)
+	}
+	cancelClose()
 
 	// A stdio run that ended because reading its input failed is not a clean exit; report it
 	// as one and a supervising client has no way to tell a crash from a normal disconnect.

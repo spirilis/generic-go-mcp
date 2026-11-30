@@ -51,11 +51,15 @@ Every POST to `/mcp` (other than a legacy `initialize` request — see below) **
 | `MCP-Protocol-Version` | Must match `params._meta["io.modelcontextprotocol/protocolVersion"]` in the body | every request |
 | `Mcp-Method` | Must match the body's `method` | every request |
 | `Mcp-Name` | Must match `params.name` or `params.uri` | `tools/call`, `resources/read`, `prompts/get` |
+| `Mcp-Name` | Must match `params.taskId` | `tasks/get`, `tasks/update`, `tasks/cancel` (the Tasks extension) |
 
 A missing or mismatched header is rejected with `400 Bad Request` and a JSON-RPC error, code `-32020`
 (`HeaderMismatch`) — the request never reaches the tool/resource handler. If `Mcp-Name`'s value isn't
 plain ASCII (or happens to collide with the encoding's own sentinel pattern), encode it with the
 base64 sentinel format: `Mcp-Name: =?base64?<base64>?=`.
+
+For `tasks/*` the mismatch error names the header and the field but neither value: a task id is a
+bearer token, and this error is logged.
 
 Every request body must also carry, inside `params._meta`:
 
@@ -234,14 +238,17 @@ middleware in front of `/mcp` only); `Host`, `Port` and `ExtraRoutes` are ignore
 not also be called. Mount it at exactly `/mcp`: the OAuth protected-resource metadata names
 `Issuer + "/mcp"`.
 
-Your server's timeouts must not cut the long-lived responses — a `subscriptions/listen` response
-and a legacy `GET` stream are SSE streams that stay open:
+Your server's timeouts must not cut the long-lived responses. A `subscriptions/listen` response
+and a legacy `GET` stream are SSE streams that stay open, and a blocking `tools/call` from a client
+without the Tasks extension may run for minutes:
 
 - leave `WriteTimeout` unset (or clear the write deadline per request with
   `http.ResponseController`);
-- leave `ReadTimeout` unset, or clear the read deadline once the body has been read. When an
-  expired read deadline interrupts the background read net/http starts after the body, the server
-  cancels the request context — which ends the stream;
+- `ReadTimeout` is safe. The handler reads the whole request body before dispatching, and net/http
+  clears the read deadline when it starts its background read at the end of the body, so the
+  deadline never cancels a request context. `TestLongBlockingCallOutlivesReadTimeout` holds this,
+  verified on Go 1.24.0, 1.26.6 and 1.27.2. `Start` uses `ReadTimeout: 30s` only against slow
+  senders;
 - make sure any middleware `ResponseWriter` wrapper implements `http.Flusher` (forwarding to the
   wrapped writer), or SSE events sit in the buffer;
 - an open stream ends when its request context does, so cancel long-lived requests from

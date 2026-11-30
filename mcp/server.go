@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
+	"time"
 
 	"github.com/spirilis/generic-go-mcp/logging"
 	"github.com/spirilis/generic-go-mcp/transport"
@@ -27,6 +29,11 @@ type ServerConfig struct {
 	// different process behind a load balancer using a different key) will fail
 	// verification on retry.
 	RequestStateKey []byte
+
+	// RequestStateTTL is how long a signed requestState stays valid: how long the user has to
+	// answer an MRTR question. Defaults to 5 minutes. Raise it for confirmations a person
+	// reads before answering; the spec asks for a short expiry, so keep it in minutes.
+	RequestStateTTL time.Duration
 
 	// PrincipalFromContext extracts an opaque identifier for the caller (e.g. an
 	// authenticated user ID) from a request's context, bound into signed requestState so
@@ -85,6 +92,13 @@ type ServerConfig struct {
 	// SkillsDirectoryRead opts into resources/directory/read and is reported as the skills
 	// extension's directoryRead setting. Ignored when Skills is nil.
 	SkillsDirectoryRead bool
+
+	// Tasks enables the io.modelcontextprotocol/tasks extension when non-nil: the capability
+	// is declared, tasks/get, tasks/update and tasks/cancel answer, and a tool whose definition
+	// sets Task may answer a tools/call with a task handle — but only when that request
+	// declares the extension. nil changes nothing. Call Server.Close at shutdown. See
+	// TaskConfig.
+	Tasks *TaskConfig
 }
 
 // Server implements the MCP protocol (2026-07-28): a stateless request router over a
@@ -96,6 +110,9 @@ type Server struct {
 	broker           *Broker
 	listTTLMs        int64
 	readTTLMs        int64
+	nonces           nonceStore
+	tasks            *taskManager
+	tasksErr         error
 }
 
 // NewServer creates a new MCP server with the given registry, resource registry, and
@@ -116,6 +133,7 @@ func NewServer(registry *ToolRegistry, resourceRegistry *ResourceRegistry, confi
 			cfg.Instructions = config.Instructions
 		}
 		cfg.RequestStateKey = config.RequestStateKey
+		cfg.RequestStateTTL = config.RequestStateTTL
 		cfg.PrincipalFromContext = config.PrincipalFromContext
 		cfg.RolesFromContext = config.RolesFromContext
 		cfg.DefaultCacheScope = config.DefaultCacheScope
@@ -124,11 +142,13 @@ func NewServer(registry *ToolRegistry, resourceRegistry *ResourceRegistry, confi
 		cfg.AdvertisedVersions = config.AdvertisedVersions
 		cfg.Skills = config.Skills
 		cfg.SkillsDirectoryRead = config.SkillsDirectoryRead
+		cfg.Tasks = config.Tasks
 	}
 	if len(cfg.AdvertisedVersions) == 0 {
 		cfg.AdvertisedVersions = SupportedVersions
 	}
-	if len(cfg.RequestStateKey) == 0 {
+	keyConfigured := len(cfg.RequestStateKey) > 0
+	if !keyConfigured {
 		key := make([]byte, 32)
 		_, _ = rand.Read(key)
 		cfg.RequestStateKey = key
@@ -154,14 +174,54 @@ func NewServer(registry *ToolRegistry, resourceRegistry *ResourceRegistry, confi
 	resourceRegistry.onChange = broker.notifyResourcesListChanged
 	resourceRegistry.onUpdate = broker.notifyResourceUpdated
 
-	return &Server{
+	s := &Server{
 		registry:         registry,
 		resourceRegistry: resourceRegistry,
 		config:           cfg,
 		broker:           broker,
 		listTTLMs:        listTTL,
 		readTTLMs:        readTTL,
+		nonces:           newMemoryNonces(),
 	}
+	if cfg.Tasks != nil {
+		s.enableTasks(*cfg.Tasks, keyConfigured)
+	}
+	return s
+}
+
+// enableTasks opens the task store and starts the task manager. A store that cannot be
+// opened leaves the extension off (logged at error): every tool still works, blocking, which
+// is how a client without Tasks uses this server anyway.
+//
+// A persistent store also keeps the requestState signing key when the application configures
+// none, so an MRTR question asked before a restart can still be answered after it.
+func (s *Server) enableTasks(cfg TaskConfig, keyConfigured bool) {
+	store, err := openTaskStore(cfg.StorePath)
+	if err != nil {
+		s.tasksErr = fmt.Errorf("cannot open the task store %s: %w", cfg.StorePath, err)
+		logging.Error("tasks extension disabled", "error", s.tasksErr)
+		return
+	}
+	if ks, ok := store.(interface{ signingKey() ([]byte, error) }); ok && !keyConfigured {
+		key, err := ks.signingKey()
+		if err != nil {
+			s.tasksErr = fmt.Errorf("cannot read the signing key from the task store %s: %w", cfg.StorePath, err)
+			logging.Error("tasks extension disabled", "error", s.tasksErr)
+			_ = store.close()
+			return
+		}
+		s.config.RequestStateKey = key
+	}
+	m := newTaskManager(s, cfg, store)
+	if err := m.restore(); err != nil {
+		s.tasksErr = fmt.Errorf("cannot read the task store %s: %w", cfg.StorePath, err)
+		logging.Error("tasks extension disabled", "error", s.tasksErr)
+		_ = store.close()
+		return
+	}
+	s.tasks = m
+	s.nonces = store
+	s.registry.onUnregister = m.cancelTool
 }
 
 func (s *Server) serverInfo() *Implementation {
@@ -207,9 +267,20 @@ func (s *Server) capabilities() ServerCapabilities {
 		// resolver-backed catalog is unenumerable by design) and hosts MUST NOT read one
 		// as proof that a server has no skills.
 		settings, _ := json.Marshal(skillsExtensionSettings{DirectoryRead: s.config.SkillsDirectoryRead})
-		caps.Extensions = map[string]json.RawMessage{SkillsExtensionID: settings}
+		caps.addExtension(SkillsExtensionID, settings)
+	}
+	if s.tasksEnabled() {
+		caps.addExtension(TasksExtensionID, json.RawMessage(`{}`))
 	}
 	return caps
+}
+
+// TasksError reports why ServerConfig.Tasks was set but the extension is off: the task store
+// could not be opened or read. The server still runs, every tool blocking, as for a client
+// without Tasks. An application that chose a persistent store for its durability can refuse to
+// start instead: check this right after NewServer. nil when Tasks is on, or was never asked for.
+func (s *Server) TasksError() error {
+	return s.tasksErr
 }
 
 // skillsEnabled reports whether this server serves the io.modelcontextprotocol/skills
@@ -316,6 +387,20 @@ func (s *Server) HandleMessage(ctx context.Context, data []byte, w transport.Res
 			return
 		}
 		result, rerr = s.handleSkillsGet(ctx, req.Params)
+	case "tasks/get", "tasks/update", "tasks/cancel":
+		// Opt-in like skills/*: without ServerConfig.Tasks these methods do not exist here.
+		if !s.tasksEnabled() {
+			writeMethodNotFound(w, req.ID, req.Method, "tasks extension not enabled")
+			return
+		}
+		switch req.Method {
+		case "tasks/get":
+			result, rerr = s.handleTasksGet(ctx, meta, req.Params)
+		case "tasks/update":
+			result, rerr = s.handleTasksUpdate(ctx, meta, req.Params)
+		default:
+			result, rerr = s.handleTasksCancel(ctx, meta, req.Params)
+		}
 	case "resources/directory/read":
 		// Gated a second time by the extension's directoryRead setting: a server that
 		// declares directoryRead:false must not answer this method.
@@ -343,7 +428,15 @@ func (s *Server) HandleMessage(ctx context.Context, data []byte, w transport.Res
 		logging.Trace("JSON-RPC response", "method", req.Method, "result", string(resultJSON))
 	}
 
-	w.WriteMessage(transport.NewSuccessResponse(req.ID, result))
+	msg := transport.NewSuccessResponse(req.ID, result)
+	if msg == nil {
+		// The result did not encode: a NaN in structuredContent, a type JSON has no form for.
+		// Writing nothing would leave a client on a byte stream waiting for ever.
+		_, err := json.Marshal(result)
+		logging.Error("result could not be encoded", "method", req.Method, "error", err)
+		msg = transport.NewErrorResponse(req.ID, &transport.RPCError{Code: transport.InternalError, Message: "Internal error"})
+	}
+	w.WriteMessage(msg)
 }
 
 // writeMethodNotFound answers -32601. reason, when non-empty, is logged but never sent: an

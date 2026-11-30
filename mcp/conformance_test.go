@@ -328,6 +328,17 @@ func TestMRTRRoundTrip(t *testing.T) {
 	if env.Error == nil || env.Error.Code != transport.MissingRequiredClientCapability {
 		t.Fatalf("expected MissingRequiredClientCapability, got %+v", env.Error)
 	}
+	// data.requiredCapabilities is a ClientCapabilities object (2026-07-28 schema), not a list
+	// of names, so a client can merge it into what it declares on the retry.
+	var data struct {
+		RequiredCapabilities map[string]json.RawMessage `json:"requiredCapabilities"`
+	}
+	if err := json.Unmarshal(env.Error.Data, &data); err != nil {
+		t.Fatalf("-32021 data is not {requiredCapabilities: {...}}: %v (data: %s)", err, env.Error.Data)
+	}
+	if got := string(data.RequiredCapabilities["elicitation"]); got != "{}" {
+		t.Errorf("requiredCapabilities.elicitation = %q, want {} (data: %s)", got, env.Error.Data)
+	}
 
 	// Second attempt: elicitation declared -> input_required.
 	env = call(t, srv, 2, "tools/call", map[string]interface{}{

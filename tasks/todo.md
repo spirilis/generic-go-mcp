@@ -1,3 +1,292 @@
+# Audit of the v0.13.0 Tasks work, and its fixes (2026-11-30) — DONE (uncommitted, untagged)
+
+Ask (user): audit the new Tasks code for memory leaks, corner cases that could break things
+(long-running goroutines above all), and expectations that the protocol, the library and the
+golang-mcp skill communicate badly to each other.
+
+Every finding came from reading the code. Where a test could be written against the unfixed
+code, it was written first and seen to fail; a finding whose test passed unfixed was struck. The
+Review says which fixes were tested which way.
+
+## Findings and fixes
+
+- [x] **1. A panic after the tool returned exited the process.** The recover covered only the
+      tool. Now: `isNilResult` (typed nil too, on the blocking path as well), `encode` recovers
+      and runs before the lock, and `execute` recovers everything after the tool.
+- [x] **2. The manager deleted keys from the tool's own `InputRequests` map.** `askLocked` copies it.
+- [x] **3. Nothing bounded a task, and abandoned tasks locked a caller out.**
+  - `TaskConfig.MaxRunTime` (1h) and `TaskOptions.MaxRunTime`: `newRun` gives every run a
+    deadline; `watch`/`expireRun` fail the task at it even when the tool ignores its context.
+  - Over `MaxPerCaller` or `MaxActive`, `start` hands the call back and it runs blocking. It is
+    no longer refused with "Too many unfinished tasks".
+- [x] **4. A task's context never ended when the tool returned.** `execute` cancels it.
+- [x] **5. A failed store write at finish left the task `working` forever.** A finished record
+      the store refuses is kept in `unsaved`; a stale non-terminal record reads `failed` ("lost").
+- [x] **6. `Unregister` missed calls inside `PromoteAfter`.** `cancelTool` marks them
+      (`taskRun.revoked`) and `start` refuses to promote them. Finished results are deliberately
+      not withdrawn (the user was offered that and did not ask for it); the comment now says so.
+- [x] **7. Unfinished tasks were bounded by count only.** `TaskConfig.MaxInputBytes` (1 MiB) over
+      arguments plus answers: a larger call runs blocking, a larger `tasks/update` is `-32602`.
+- [x] **8. The sweep waited for traffic and scanned the whole store under the lock.** It now runs
+      on a `time.AfterFunc` timer (armed only while something can expire, stopped by `Close`) and
+      deletes by id from the manager's index (`deleteAll`). bbolt `consume` drops old nonces.
+- [x] **9. A promoted MRTR retry forgot the answers it arrived with.** `start` seeds `Answers`.
+- [x] **10. Results were marshalled under the manager's lock.** Fixed with 1 (`encode`). bbolt
+      still fsyncs under the lock: documented, not changed.
+- [x] **11. A full task id reached the debug log** on an `Mcp-Name` mismatch. The error for
+      `tasks/*` names no value.
+- [x] **The example server** exits when `-task-store` names a file that cannot be opened
+      (`Server.TasksError()`); it used to carry on with Tasks silently off.
+- [x] **Docs.** README, CLAUDE.md (rules 4–8 and key behaviours), HTTP-TRANSPORT.md,
+      `tasks/lessons.md`. The skill is logged in `~/src/skills/tasks/todo.md`.
+
+Not changed, by decision:
+- **`MaxFinishedBytes` evicts oldest-first across all callers.** Noted in the docs.
+- **An MRTR hook can run with no answers.** SEP-2322 (as the conformance suite quotes it) asks
+  servers to re-request a missing answer, not to refuse the retry, and enforcing it adds no
+  security: a client can send a made-up "accept". It stays the hook's job, as documented.
+
+## Review
+
+**Reproduced.** Eight findings failed a test written against the unfixed code: 1 (the test
+binary died of a nil dereference), 2, 3 (the cap), 4, 5, 6, 8 (the idle sweep) and 9. Findings 3
+(run time), 7 and 11 were absent limits, so their tests came with the fix.
+
+**Tested by removing the fix.** Three pieces had no test of their own at first: the top-level
+recover in `execute`, the refusal to promote a call whose request is already done, and the nonce
+sweep in bbolt `consume`. Each now has one, and each test fails when its fix is taken out.
+
+**Departures from the approved plan.**
+- A failed store write keeps the finished record in memory (`unsaved`), so the client gets its
+  result. The plan said to answer "lost"; that is now only the answer for a stale marker with
+  nothing behind it.
+- A `tasks/update` that answers nothing outstanding no longer writes to the store.
+
+**Struck.** The audit suspected that bbolt skips records when a sweep deletes through a cursor.
+`TestBoltSweepRemovesEveryExpiredRecord` (700 expired records, one sweep) passes on bbolt 1.4.3
+unfixed, so the open-time sweep keeps its cursor loop.
+
+**Verified.**
+- `go test -race ./...` passes (three times in a row, then twice more after later edits);
+  `go vet`, `gofmt -l` and `go mod tidy -diff` are clean. New tests are in
+  `mcp/tasks_audit_test.go`; the timing-sensitive ones pass `-race -count=20`.
+- Conformance suite 0.2.0-alpha.12 against `examples/conformance`: every `tasks-*`,
+  `input-required-result-*` and `server-stateless` scenario gives the same result as before the
+  fixes (`tasks-lifecycle` 9/9, `server-stateless` 29/29, the same four expected exceptions).
+- The six v0.12.0 consumers build, vet and pass their tests against the working tree through a
+  throwaway `GOWORK`: genome-vcf-mcp 12 packages, mcp-kube-baker 11, mcp-linux-over-ssh 7,
+  onenote-mcp 5, oura-mcp 7, youtube-mcp 4. None of their `go.mod` files was touched.
+
+**Behaviour changes since the first v0.13.0 draft** (nothing was tagged, so no release changed):
+- over a task cap a call runs blocking instead of being refused;
+- a task run ends at `MaxRunTime` (1h by default);
+- `tasks/update` refuses answers past `MaxInputBytes`, and ignores (without a store write) an
+  update that answers nothing outstanding;
+- a nil result is `-32603` on the blocking path too, where a typed nil used to panic.
+
+**Not covered.** A real interactive Claude Code session against `slow_report`. Fairness of
+`MaxFinishedBytes` eviction between callers. The store writes under the manager's lock.
+
+**Older than Tasks, found on the way, fixed afterwards (user asked).**
+- **A panicking tool exited a stdio or UNIX server.** `transport/stream.go` runs each request in a
+  goroutine of its own with no recover. `recoverHandler` now recovers there, logs the panic and
+  stack, and answers the request `-32603` unless it was already answered (a client on a byte
+  stream sees no connection drop). `TestStreamHandlerPanicIsContained` killed the test binary
+  before the fix.
+- **A result that does not encode got no answer at all.** `NewSuccessResponse` drops the marshal
+  error and the writers skip nil, so a NaN in `structuredContent` left a stdio client waiting
+  for ever (HTTP sent a 200 with an empty body; checked with a run). The router now answers
+  `-32603`
+  (`TestUnencodableResultIsAnInternalError`).
+- The task goroutine's three recover sites now log the stack as well.
+- **In `mcp`, `transport` and `compat`, no other goroutine the library starts runs a tool or
+  handler:** the rest are accept loops, a keep-alive, channel selects and the compat overlay's
+  notification stream. `auth` has two background goroutines of its own (OIDC discovery, and the
+  store sweep, which calls `Sweep` on the configured storage); they were not part of this fix.
+
+**The store writes under the manager's lock: measured, left as it is.** One state change holds
+the lock for one bbolt commit. On this machine's ext4 disk: 1 ms median (4 ms max) for a marker
+or a small result, 16 ms median (20 ms max) for a 4 MiB result; fsync is nearly all of a small
+write. Only `tasks/*`, task-capable calls from clients that declare the extension, `Unregister`
+and `Close` take that lock; plain blocking calls never do. (With a `StorePath`, a hook retry on
+the blocking path still spends its nonce through bbolt's single writer, so it waits behind a
+write in flight.) These numbers are a floor: a cluster volume is slower, and a small write is
+nearly all fsync. Moving the I/O out would need a
+write-behind queue in which every acknowledgement still waits for its own write (the `working`
+marker must be durable before the handle is returned), and bbolt has one writer anyway, so the
+only gain is that polls and cap checks stop waiting behind a write. Revisit if a volume makes a
+commit take 100 ms or more, or polls visibly lag. Known edge: `close` takes the lock without a
+bound, so a write stuck on a dead volume outlasts `Close`'s context.
+
+# v0.13.0: MCP Tasks extension and continuation hooks (2026-11-30) — DONE (uncommitted, untagged)
+
+Ask (user, 2026-11-30): MCP Tasks (`io.modelcontextprotocol/tasks`, 2026-07-28 extension). A long tools/call
+returns a task handle; the client polls `tasks/get`; mid-task elicitation goes through `tasks/update`.
+- Mid-task input: a **callback hook in the consuming app**, run with the answer.
+- **Finished results in bbolt.**
+- **Every tool still works in blocking mode:** many clients don't know Tasks.
+- **Teach it in the golang-mcp skill.**
+
+Full plan: ~/.claude/plans/for-generic-go-mcp-take-a-robust-zebra-of-839b1269-5b9f-47f4-b261-3cbf36ab526c.md.
+Not committed, tagged or pushed: the user releases.
+
+## Hard constraints
+- Stdlib + bbolt only. No new module dependencies.
+- Unchanged: the `NewServer`, `Register`/`RegisterWithOptions`, `ToolFunction` and `transport.ResponseWriter`
+  method sets (oura's `ouratest` implements ResponseWriter by hand).
+- `ServerConfig.Tasks == nil` changes nothing: no capability, -32601 for `tasks/*`, tools/call byte-identical.
+- **Blocking mode is the baseline.** A request that doesn't declare the extension takes today's path. No
+  tools/call ever answers -32021 for a missing tasks extension, and no option makes Tasks required.
+- Hooks re-enter the *registered* function, so app wrappers apply to them: youtube `wrap`, onenote
+  `loggingRegistrar`, oura `t.wrap`.
+- Task logs never carry arguments, state or results (oura rule).
+
+## Spec checks (step 1) — DONE
+- Core 2026-07-28 `MissingRequiredClientCapabilityError.data.requiredCapabilities` is a **ClientCapabilities
+  object**. The library sent `["elicitation"]`, a pre-existing bug fixed first, separately (below).
+- `CompletedTask.result` is "the structure of the original result", i.e. a CallToolResult. That extends
+  Result, so it carries its own `resultType: "complete"`.
+- URL-mode elicitation is `{mode:"url", message, url}`; there is no `elicitationId` in 2026-07-28. The
+  client capability is `elicitation: {form?, url?}`. Phase D is a follow-up.
+
+## Steps
+- [x] Fix (pre-existing): -32021 `data.requiredCapabilities` as an object; `MissingCapabilityError.Extensions`.
+- [x] Phase A — continuation hooks over MRTR:
+  - [x] `ToolRequest.Continuation`/`State`, `BindState`, `NeedInputThen`, `WithHooks`/`Hooks`.
+  - [x] requestState `c`/`s`/`n`.
+  - [x] Single-use nonces.
+  - [x] `ServerConfig.RequestStateTTL`.
+  - [x] Nil-safe on a literal ToolRequest; 8 KiB state cap.
+- [x] Phase B — Tasks core:
+  - [x] `TaskConfig`, `Tool.Task`/`TaskOptions`, memory store, `tools/call` promotion and handoff.
+  - [x] `tasks/get|update|cancel`.
+  - [x] `InTask`/`SetTaskStatus`.
+  - [x] Caps counted by goroutine; `Unregister` cancels (re-`Register` does not).
+  - [x] `Server.Close`, capability merge, `HasExtension`.
+  - [x] `Mcp-Name` for `tasks/*`; compat strips the extension.
+  - [x] Example `slow_report`.
+- [x] 7a: does `Start`'s ReadTimeout cancel a long blocking call? **No.** `startBackgroundRead` clears the read
+      deadline once the body hits EOF, and handlePost reads the whole body before dispatching. The v0.12.0 note
+      below ("SSE streams under Start likely end after ~30s") was wrong. The Handler doc comment is corrected,
+      and TestLongBlockingCallOutlivesReadTimeout guards the ordering.
+- [x] Phase C — bbolt store:
+  - [x] Terminal and `input_required` records; restart sweep from `working` to `failed`.
+  - [x] Persisted signing key; on-disk nonces; compaction.
+- [x] Docs: README, CLAUDE.md, LEGACY-COMPAT.md, HTTP-TRANSPORT.md, GOLANG-MCP-CONVERT §6.
+- [x] Skill `~/src/skills/golang-mcp-2026-07-28`:
+  - [x] references/tasks-and-continuations.md, plus edits to the existing references.
+  - [x] Skeleton `Close` wiring.
+  - [x] Stamp checks.
+- [x] Six consumers build and test against the working tree (throwaway go.work).
+
+## Review
+
+**Verified:**
+- `go test -race ./...`, 5 runs green; `go vet`, gofmt and `go mod tidy` are clean (no go.mod change).
+- New tests:
+  - `mcp`: tasks_test.go, tasks_regress_test.go, continuation_test.go, taskstore_bolt_test.go;
+  - `transport`: http_tasks_test.go, http_readtimeout_test.go;
+  - `compat`: tasks_test.go;
+  - `examples/tools`: slow_report_test.go.
+- Mutation-checked: the compat strip, the poll-while-answering map race (fatal before the fix), the
+  nil-bucket panic on a foreign bbolt file, and the early nonce spend.
+- End to end over real HTTP with the example binary and curl:
+  - discover declares both extensions;
+  - promotion after 2 s, then live `statusMessage`;
+  - a wrong `Mcp-Name` → -32020;
+  - `input_required`, then a SIGTERM restart, then the task is still `input_required`;
+  - `tasks/update` → the hook ran and the task completed, with the nested result's `resultType`
+    "complete" and `ttlMs` ≈ 1h;
+  - a client without Tasks or elicitation gets a plain blocking result after 3 s.
+- 7a measured on Go 1.24.0, 1.26.6 and 1.27.2: ReadTimeout does not cancel a long blocking call.
+- Six consumers built, vetted and tested against the working tree via a throwaway go.work (oura e2e
+  and `ouratest` included), with no go.mod touched: mcp-kube-baker, genome-vcf-mcp, onenote-mcp,
+  oura-mcp, youtube-mcp and mcp-linux-over-ssh.
+- The skill stamps twice (plain, `--passthrough`) with `--replace-generic-go-mcp`. Both pass tidy,
+  gofmt, vet, `test -race` and `helm lint`; the overlay also passes `-count=20` and
+  `-short -count=20`.
+
+**Departures from the approved plan:**
+- **Lazy sweep:** piggybacked on task traffic every 30 s, with no sweeper goroutine to own and stop.
+- **Input timeout:** an `input_required` task whose time runs out ends `cancelled` with a status
+  message, not `failed`, which the spec reserves for JSON-RPC errors.
+- **Compaction:** bbolt compaction runs at open only. Freed pages are reused while running.
+- **`NeedInput` behaviour changes:**
+  - it refuses an empty ask and more than 16 keys (shared validation with `NeedInputThen`);
+  - signing moved from `NeedInput` to the router, so a bare `ToolRequest` literal no longer panics;
+  - `ToolRequest` lost its unexported `ctx`/`server` fields.
+- **An unopenable `StorePath`** turns Tasks off (logged at error), and the new `Server.TasksError()`
+  lets `main` refuse to start. The user chose bbolt for durability, so it is surfaced, not silent.
+- **`mcp` now imports bbolt** (and with it x/sys), so a server without OAuth links it too. The README
+  dependency note is updated.
+- **The `-32021` data fix is wire-visible:** `requiredCapabilities` is now an object, per the core
+  schema, not a list.
+- **Skill assets:** `Server.Close` went into `App.Close` (skeleton) and `App.Shutdown` (overlay),
+  which is where they close stores, not `main.go`.
+
+**Fixed after review (advisor), each with a test:**
+- **Fatal map race:** `tasks/get` rendered the live `inputRequests` map after unlocking while
+  `tasks/update` deleted from it, a fatal concurrent map write. Now copied (`clone` and the wire).
+  Mutation-checked.
+- **Panic on a foreign file:** a foreign bbolt file at `StorePath` panicked `NewServer`, because the
+  compaction sweep ran with no buckets. Mutation-checked.
+- **Nonce spent too early:** a continuation's nonce was spent before a "too many tasks" refusal, so
+  the caller's retry failed as already used. Now it is spent only once the call is sure to run.
+  Mutation-checked.
+- **Failure text:** library-caused failures (restart, shutdown, oversized result) carry the
+  actionable sentence in `error.message`, which is what Claude Code hands the model; before, it
+  said "Internal error" there.
+- **Unbounded retention:** finished tasks were retained without a bound, so a looping client could
+  grow the store forever. Added `TaskConfig.MaxFinishedBytes` (default 64 MiB), dropping the oldest
+  first. Mutation-checked.
+- **Log ids:** logs carried whole task ids (bearer-like). Now an 8-character prefix.
+- **Arguments on disk:** a running task's arguments were written to bbolt. A `working` record is now
+  stored without arguments or answers; a waiting one keeps them, since it resumes from them.
+- **Per-task key total:** a task asking more than 16 keys in all would wait forever (Claude Code
+  ignores keys beyond 16 per task). It now fails at once. Mutation-checked.
+- **`PromoteAfter: 0` race:** it raced the tool, so an instant tool could answer inline. A full run
+  under load caught it. 0 now promotes before the goroutine starts, deterministic by construction.
+  `TestPromoteAfterZeroIsAlwaysATask` guards the behaviour, but cannot reproduce the old race
+  without load.
+
+**Conformance suite** (`@modelcontextprotocol/conformance` 0.2.0-alpha.12, 2026-11-30, run with
+the user's consent):
+- **New `examples/conformance` fixture server.** It serves the tools the scenarios call by name;
+  test-only, with no auth and no compat.
+- **Tasks:** `tasks-lifecycle` 9/9, `capability-negotiation` 5/5, `wire-fields` 4/4,
+  `request-state-removal` 3/3, `mrtr-input` 4/4, `request-headers` 5/5, `dispatch-and-envelope`
+  9/9, `mrtr-composition` 2/2. Every message also passed the suite's JSON-schema check
+  (`wire-schema-valid`).
+  - `tasks-required-task-error` 1/2 **by design**: it wants a "task-required" tool that answers
+    blocking clients `-32021`, and the user's rule forbids that. The `data` shape check passed.
+  - `tasks-status-notifications` is skipped by the suite itself (harness pending).
+- **MRTR (`input-required-result-*`):** all pass except three cases.
+  - `non-tool-request` fails: no prompts (pre-existing).
+  - `missing-input-response` and `ignore-extra-params` warn. Both send `inputResponses` with no
+    `requestState`, which v0.12.0 refuses on purpose.
+  - `multi-round` (4/4) passes only through continuation hooks, since state must carry from
+    round 2 to round 3.
+- **`server-stateless` 29/29** against the fixture, including
+  `sep-2575-server-rejects-undeclared-capability`, which requires `requiredCapabilities` to be an
+  object: the pre-existing `-32021` fix.
+- **Skills acceptance:** enumeration 32/32 (30/30 legacy), manifest 6/6, directory 7/7, on
+  2026-07-28 and 2025-11-25 against examples/go-mcp with `-legacy-compat`.
+- **No regressions.** 23 general 2026-07-28 scenarios against examples/go-mcp give identical
+  results on this tree and on a v0.12.0 baseline (`git archive HEAD`). Their shared failures are
+  pre-existing:
+  - fixture tools that example lacks;
+  - no prompts;
+  - no `x-mcp-header` tool;
+  - `-legacy-compat` routing `_meta`-less requests as legacy (LEGACY-COMPAT.md known limitation 1).
+
+**Not done or not verified:**
+- **No real Claude Code interactive session** was run against the example; this environment is
+  headless. To do: run `go-mcp -mode http -task-store /tmp/t.db`, connect Claude Code 2.1.304+
+  interactively, call `slow_report`, and watch `/tasks`.
+- **Phase D (URL-mode elicitation helpers)** is a follow-up.
+- **Consumer adoptions** are follow-ups after the user tags v0.13.0.
+
+
 # v0.12.0: any OIDC provider, access rules, app-defined roles (2026-11-26) — DONE (uncommitted, untagged)
 
 Ask (user, 2026-11-26): OAuth beyond GitHub. GitHub stays the privileged, two-value setup (easy in a Helm

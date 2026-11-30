@@ -102,7 +102,7 @@ same call (new JSON-RPC `id`, same `name`/`arguments`) with `inputResponses` and
 | Code | Meaning |
 |---|---|
 | `-32020` | Streamable HTTP header missing or disagreeing with the body |
-| `-32021` | Request needs a client capability that was not declared |
+| `-32021` | Request needs a client capability that was not declared. `data.requiredCapabilities` is a capabilities object: `{"elicitation": {}}`, or `{"extensions": {"io.modelcontextprotocol/tasks": {}}}` |
 | `-32022` | `protocolVersion` is not one this server implements (`data.supported` lists what is) |
 | `-32601` on `initialize` | Legacy handshake attempted against a stateless server |
 
@@ -114,6 +114,11 @@ implemented here. Resource templates and `completion/complete` **are** implement
 variables — `ref/prompt` is rejected, since prompts are not implemented yet (the HTTP layer already reserves `prompts/get`
 for the `Mcp-Name` header rule, and a `subscriptions/listen` filter may set `promptsListChanged`,
 but nothing will ever fire it).
+
+From the Tasks extension: `notifications/tasks` and a `subscriptions/listen` filter's `taskIds` are
+not implemented. Both are optional, Claude Code polls instead, and the listen acknowledgment omits
+`taskIds`, which tells a client none were agreed. Neither are 2025-11-25 core Tasks, nor helpers for
+URL-mode elicitation.
 
 The `subscriptions/listen` **graceful-closure response** is also unimplemented. The spec SHOULDs
 that a server-initiated teardown reply to the still-open listen request with an empty
@@ -144,15 +149,21 @@ rationale, the hard-cutover decisions, and a worked wire-to-Go-types example.
   `resources/directory/read`, with a loader that turns an `embed.FS` of skill directories into a
   catalog whose digests, sizes and frontmatter cannot disagree with the files. Off unless you
   configure it
+- **MCP Tasks** - Opt-in support for the `io.modelcontextprotocol/tasks` extension (SEP-2663). A
+  long tool call becomes a task the client polls, for clients that declare the extension. Every
+  other client gets the same tool as a plain blocking call. Off unless you configure it
+- **Continuation hooks** - A tool asks the user something with `NeedInputThen` and resumes in a hook
+  with the answer and state it saved, instead of re-running from the top. It works over plain MRTR
+  and inside a task alike
 - **Production Ready** - BoltDB token storage, HMAC-signed MRTR request state, graceful shutdown
 - **Small Dependency Surface** - `transport` imports nothing beyond the Go standard library; `mcp`
-  adds only `gopkg.in/yaml.v3` (for parsing skill frontmatter). `auth` (BoltDB) is opt-in, pulled in
-  only if you import it
+  adds `gopkg.in/yaml.v3` (skill frontmatter) and `go.etcd.io/bbolt` (the optional persistent task
+  store). `auth` adds no module beyond those
 
 ## Using this library from another project
 
 ```bash
-go get github.com/spirilis/generic-go-mcp@v0.12.0
+go get github.com/spirilis/generic-go-mcp@v0.13.0
 ```
 
 ## Quick Start
@@ -1010,6 +1021,162 @@ methods answer `-32601` — the same probe clients use to detect an unimplemente
 - A skill over 512 files or 16 MiB is refused unless `AllowOversizedSkills(true)`.
 - Frontmatter values that YAML 1.1 would have typed (an unquoted date, `014`) now reach the wire as
   a YAML 1.2 parser reads them.
+
+### Long-running tools: MCP Tasks
+
+A tool that can run for a long time sets `Task` on its definition, and the server sets
+`ServerConfig.Tasks`:
+
+```go
+registry.Register(mcp.Tool{
+    Name:        "build_report",
+    InputSchema: schema,
+    // Runs inline for 5s; past that, a client that declared the tasks extension gets a task handle.
+    Task: &mcp.TaskOptions{PromoteAfter: 5 * time.Second, PollInterval: 10 * time.Second},
+}, buildReport)
+
+srv := mcp.NewServer(registry, resources, &mcp.ServerConfig{
+    PrincipalFromContext: who,                                    // tasks belong to their caller
+    Tasks:                &mcp.TaskConfig{StorePath: "/data/tasks.db"}, // "" keeps them in memory
+})
+if err := srv.TasksError(); err != nil {
+    log.Fatal(err) // the store would not open; without this check tools just run blocking
+}
+// ... at shutdown, after trans.Stop():
+srv.Close(ctx) // cancels running tasks and closes the store
+```
+
+**Every tool still works for clients that don't know Tasks.** The server decides per call. A call
+becomes a task only when the tool sets `Task` *and* that request declares
+`extensions["io.modelcontextprotocol/tasks"]`. Every other call (most clients today, kagent agents,
+`claude -p`, and every legacy client through `compat`) runs blocking, exactly as before. No
+`tools/call` is ever refused for lack of Tasks.
+
+| Client declares | A long tool | A tool that asks the user |
+|---|---|---|
+| Tasks + elicitation (Claude Code interactive, claude.ai) | becomes a task after `PromoteAfter` | asked through `tasks/get` + `tasks/update` (after promotion) or MRTR (before); the hook runs with the answer |
+| Tasks, no elicitation | task | check `req.ClientCapabilities.HasElicitation()` before the expensive work, and fall back |
+| Elicitation, no Tasks | blocking: fit the client's timeout, or make the work resumable | MRTR round trip; the hook runs on the retry |
+| Neither | blocking, resumable | the fallback: a confirmation through the model, or an actionable `ErrorResultf` |
+
+**What a task looks like.**
+- `tools/call` answers with a flat handle: `{"resultType":"task", "taskId", "status":"working",
+  "createdAt", "lastUpdatedAt", "ttlMs":null, "pollIntervalMs"}`.
+- `tasks/get {taskId}` answers with the same fields plus, by status, `inputRequests`
+  (`input_required`), `result` (`completed`, the full CallToolResult) or `error` (`failed`).
+- `tasks/update {taskId, inputResponses}` answers the outstanding questions, and
+  `tasks/cancel {taskId}` stops the task. Both answer with an empty acknowledgment.
+- Over HTTP, each of the three carries `Mcp-Name: <taskId>`.
+
+**Statuses.**
+- An `isError` result is `completed`, not `failed`; `failed` means a JSON-RPC-level error (the
+  tool's Go error, a panic, a result over `MaxResultBytes`, a run past `MaxRunTime`).
+- `cancelled` means the task's result is dropped. It does not mean nothing happened: cancellation
+  is cooperative, and the tool may have finished its side effect first.
+- An unknown task, another caller's task and an expired task all answer `-32602`. An expired task
+  says "Task has expired" until its record is swept (within 30s), then "Unknown task" like the
+  others. A `tasks/*` call that does not declare the extension answers `-32021`.
+
+**Inside the tool.**
+- `mcp.InTask(ctx)` is true from the first line of a call that may become a task, so a wrapper
+  can replace a deadline meant for blocking calls with a longer one. Replace it, never remove it.
+- `mcp.SetTaskStatus(ctx, "40 of 212 files")` sets the `statusMessage` clients show.
+- Both are no-ops for a blocking call.
+- **A task's context survives the HTTP request, so the library bounds it.**
+  - It ends when the tool returns, as a request's context does.
+  - It ends at `MaxRunTime` (1h by default, or `TaskOptions.MaxRunTime` for one tool) with
+    `context.DeadlineExceeded`, and the task then fails with a message saying so, whether or not
+    the tool returns. Clients do not reliably cancel tasks they abandon, so nothing else would
+    stop a tool stuck on an upstream call.
+  - It is cancelled by `tasks/cancel`, by `Registry.Unregister` of the tool (but not by
+    re-registering it) and by `Server.Close`.
+- **`Unregister` stops the tool's work, not its finished results.** Unfinished tasks are
+  cancelled, and a call still inside `PromoteAfter` may answer but can no longer become a task.
+  Results already finished stay collectable by the caller that started them, until `Retention`.
+- **The library never changes what the tool hands it.** It copies the `InputRequests` map of an
+  ask, so a tool may reuse one map for every call.
+- **A tool's mistakes fail one task, not the server.** A panic, a nil result (including a nil
+  pointer returned as `mcp.Result`) and a result that cannot be encoded all end as `failed`.
+  A blocking call is covered too, on every transport: a nil or unencodable result answers
+  `-32603`, and so does a panicking tool over stdio or a UNIX socket (over HTTP the connection
+  ends instead). The panic value and stack go to the error log, never to the client.
+
+**`TaskConfig`.**
+- `StorePath`: a bbolt file of the library's own, never shared with another store. Finished tasks
+  and tasks waiting for input survive a restart there. A task that was running when the process
+  died reads `failed`, never "unknown", so a client does not repeat the work blindly. When no
+  `RequestStateKey` is configured, the store also keeps the requestState signing key.
+- `Retention` (1h), `InputTimeout` (24h), `PollInterval` (5s). Expiry runs on a timer of the
+  library's own, armed only while something can expire: a finished record is deleted within 30s
+  of its `Retention`, on an idle server too.
+- `MaxRunTime` (1h) bounds one run of a task's tool, as above.
+- `MaxPerCaller` (16) and `MaxActive` (256) count running goroutines plus tasks waiting for input.
+  **A call over a cap is not refused: it runs blocking**, exactly as for a client without Tasks.
+  The caps limit background work, never the tool.
+- `MaxInputBytes` (1 MiB) bounds the arguments plus answers one unfinished task holds. A call with
+  larger arguments runs blocking; a `tasks/update` that would pass it answers `-32602`.
+- `MaxResultBytes` (4 MiB). It applies only once a call is a task: an inline or blocking result is
+  returned whatever its size, so a tool with large output should bound it itself.
+- `MaxFinishedBytes` (64 MiB) bounds finished tasks kept together. Past it, the oldest are dropped
+  before their `Retention` ends, whoever they belong to.
+- When the store refuses a write (a full volume), a finished task is kept in memory so its client
+  still gets the result. State changes are written under the manager's lock, so a slow volume
+  slows every poll.
+- A task asks at most 16 input keys in all, which is Claude Code's per-task limit.
+- Logs name a task by an 8-character prefix of its id, never the whole id.
+
+Task state lives in the process: **run one replica.** `examples/tools/slow_report.go` is the
+reference tool.
+
+### Continuation hooks
+
+`req.NeedInput` asks the client something, and the retry runs the tool again from the top.
+`req.NeedInputThen(hook, state, reqs)` asks the same way, but the answer comes back to a hook, along
+with the state the tool saved. The first phase never runs twice:
+
+```go
+first := func(ctx context.Context, req *mcp.ToolRequest) (mcp.Result, error) {
+    item, removed := resolve(req) // the expensive or side-effect-free part
+    if !req.ClientCapabilities.HasElicitation() {
+        return mcp.ErrorResultf("this deletes %d sub-items; call again with include_subitems=true", len(removed)), nil
+    }
+    return req.NeedInputThen("confirm", deleteState{Item: item, Removed: removed},
+        mcp.InputRequests{"ok": mcp.NewElicitRequest("form", "Delete "+item+"?", schema)})
+}
+confirm := func(ctx context.Context, req *mcp.ToolRequest) (mcp.Result, error) {
+    var st deleteState
+    if err := req.BindState(&st); err != nil {
+        return nil, err
+    }
+    if ans, ok := req.ElicitResponse("ok"); !ok || !ans.Accepted() { // no answer counts as no
+        return mcp.ErrorResultf("not deleted"), nil
+    }
+    // re-check that the world still matches st, then act
+}
+registry.Register(tool, mcp.WithHooks(first, mcp.Hooks{"confirm": confirm}))
+```
+
+- **The library calls the registered function back.** `req.Continuation` names the hook,
+  `req.State` holds the saved state, and `req.Arguments` the original arguments. `WithHooks` only
+  dispatches on `req.Continuation`, so whatever wraps the registered function (logging, quotas,
+  deadlines) wraps the hooks too.
+- **It works with and without Tasks.**
+  - Without Tasks, the hook name and state ride inside the signed `requestState`, and that
+    requestState is **single-use**.
+  - In a task they live in the task record.
+- **Outside a task, keep hooks quick.** The requestState is spent before the hook runs, so a
+  client that times out and retries is refused ("requestState already used"), and a lost response
+  leaves the act done with nobody told. A hook that must do long work should start it detached
+  and memoised, so a fresh call can find it.
+- **A missing answer is the hook's to handle.** Outside a task the hook runs even when the retry
+  carries no answer for a key; treat that as a decline. In a task it runs only once every key is
+  answered.
+- **State limits.** State is at most `MaxContinuationState` (8 KiB). It is signed, not encrypted,
+  so it is visible to the client: no secrets.
+- **Testing.** A bare `&mcp.ToolRequest{...}` literal works in unit tests, for both the asking side
+  and the hook side (set `Continuation`, `State` and `InputResponses`).
+- **TTL.** `ServerConfig.RequestStateTTL` (default 5m) bounds how long the user has to answer an
+  MRTR question.
 
 ### Change Notifications
 

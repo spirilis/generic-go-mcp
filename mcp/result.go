@@ -5,6 +5,9 @@ package mcp
 const (
 	ResultTypeComplete      = "complete"
 	ResultTypeInputRequired = "input_required"
+	// ResultTypeTask marks a task handle (CreateTaskResult): a tools/call answered by the
+	// tasks extension instead of a CallToolResult. Never used on any other result.
+	ResultTypeTask = "task"
 )
 
 // CacheScope values for CacheableResult.
