@@ -26,11 +26,28 @@ type Option func(*serviceOptions)
 type serviceOptions struct {
 	roles     []Role
 	adminRole string
+	storage   Storage
 }
 
 // WithRoles declares the roles this application understands.
 func WithRoles(roles ...Role) Option {
 	return func(o *serviceOptions) { o.roles = append(o.roles, roles...) }
+}
+
+// WithStorage makes the service keep its tokens, clients, users and consents in s instead of
+// the bbolt file at auth.storage.dbPath, which is then ignored. Use it to share one store
+// between replicas (a SQL database, say); the auth/storagetest package checks an
+// implementation against the contract this package relies on.
+//
+// The service owns s from the call to NewAuthService: if NewAuthService returns an error it
+// has closed s, and otherwise AuthService.Close closes it. Either way s is closed exactly once.
+//
+// Two optional interfaces matter for such a store. Without Sweeper nothing expired is ever
+// removed, and /register refuses new clients once 2000 self-registered clients have piled
+// up. Without UserIterator the startup check that a provider's issuer has not
+// changed (see "Upgrading to v0.12.0" in the README) is skipped.
+func WithStorage(s Storage) Option {
+	return func(o *serviceOptions) { o.storage = s }
 }
 
 // WithAdminRole makes the admin API (/admin/clients) available to principals holding role,
@@ -382,13 +399,20 @@ func (svc *AuthService) sameIssuer(id Identity) bool {
 // Records of providers no longer configured are left alone: nobody can sign in as them.
 //
 // The guard is only as durable as the store: with a new database file the old users, and the
-// check, are gone, while application data keyed by their ids may not be.
-func checkStoredIssuers(s *BoltStorage, providers []config.ProviderConfig) error {
+// check, are gone, while application data keyed by their ids may not be. A store that does not
+// implement UserIterator cannot be checked; that is logged and startup goes ahead.
+func checkStoredIssuers(s Storage, providers []config.ProviderConfig) error {
+	it, ok := s.(UserIterator)
+	if !ok {
+		logging.Warn("auth store cannot list its users (no UserIterator): skipping the check that "+
+			"each provider's issuer is unchanged", "store", fmt.Sprintf("%T", s))
+		return nil
+	}
 	current := make(map[string]string, len(providers))
 	for _, p := range providers {
 		current[p.Name] = providerIssuer(p)
 	}
-	return s.forEachUser(func(u *User) error {
+	return it.ForEachUser(context.Background(), func(u *User) error {
 		id := identityFromUser(u)
 		want, ok := current[id.Provider]
 		if !ok || id.Issuer == want {

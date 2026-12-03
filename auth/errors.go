@@ -22,6 +22,10 @@ var (
 	ErrConsentBindingMismatch = errors.New("consent request was started in a different browser")
 )
 
+// storeUnavailableMessage is the error_description of an answer to a request the auth store
+// could not serve (a database restart, say): 503, so the client retries and keeps its tokens.
+const storeUnavailableMessage = "The authorization store is temporarily unavailable; try again"
+
 // OAuthError represents an OAuth error response per RFC 6749
 type OAuthError struct {
 	Error            string `json:"error"`
@@ -86,8 +90,11 @@ func (svc *AuthService) tokenError(w http.ResponseWriter, errorCode, description
 	// A client treats a 400 as "this grant is dead" and discards its refresh token; a fault
 	// on this side must not read that way.
 	status := http.StatusBadRequest
-	if errorCode == "server_error" {
+	switch errorCode {
+	case "server_error":
 		status = http.StatusInternalServerError
+	case "temporarily_unavailable":
+		status = http.StatusServiceUnavailable
 	}
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(OAuthError{

@@ -176,7 +176,10 @@ Implements authentication and authorization for HTTP/SSE mode.
 - Per-client consent screen (`auth/consent.go`) before a client the operator did not list in
   `auth.clients` first receives a code. It closes the open-registration confused-deputy hole: see
   the README's "The consent screen".
-- Token persistence (BoltDB)
+- Token persistence (BoltDB by default; `auth.WithStorage` plugs in any `auth.Storage`, checked
+  by the `auth/storagetest` conformance suite. Optional `Sweeper` / `UserIterator` interfaces.)
+- Store outages are 503 / `temporarily_unavailable`, never 401 / `invalid_grant`: only the
+  not-found sentinels mean a token, client or user is gone (v0.13.2)
 - Session management
 - Authentication middleware
 
@@ -594,6 +597,7 @@ generic-go-mcp/
 ├── config/               # PUBLIC: Configuration types and loading
 ├── logging/              # PUBLIC: Structured logging
 ├── auth/                 # PUBLIC: OAuth authentication (HTTP mode)
+│   └── storagetest/      # PUBLIC: conformance suite for a custom auth.Storage
 ├── transport/            # PUBLIC: Transport abstractions (stdio, HTTP/SSE)
 ├── mcp/                  # PUBLIC: MCP protocol implementation
 ├── compat/               # PUBLIC: Optional legacy (2025-11-25 and earlier) compatibility overlay

@@ -108,7 +108,9 @@ func (ts *TokenService) GenerateAuthorizationCode(
 	return authCode, nil
 }
 
-// ValidateAccessToken checks if an access token is valid
+// ValidateAccessToken checks if an access token is valid. It returns ErrTokenNotFound for a
+// token the store does not have and ErrTokenExpired for one past its expiry; any other error is
+// the store's own, returned as is, meaning the store could not answer (check with errors.Is).
 func (ts *TokenService) ValidateAccessToken(token string) (*AccessToken, error) {
 	accessToken, err := ts.storage.GetAccessToken(context.Background(), token)
 	if err != nil {

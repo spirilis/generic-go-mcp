@@ -144,7 +144,7 @@ func (svc *AuthService) CompactStore(ctx context.Context) (CompactResult, error)
 		return CompactResult{}, ErrCompactUnsupported
 	}
 	swept := 0
-	if sw, ok := svc.storage.(sweeper); ok {
+	if sw, ok := svc.storage.(Sweeper); ok {
 		n, err := sw.Sweep(ctx, time.Now(), unusedClientMaxAge)
 		if err != nil {
 			return CompactResult{}, fmt.Errorf("sweep before compact: %w", err)

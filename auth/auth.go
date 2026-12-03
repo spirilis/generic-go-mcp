@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"slices"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/spirilis/generic-go-mcp/config"
+	"github.com/spirilis/generic-go-mcp/logging"
 )
 
 // AuthService is the main entry point for all auth operations
@@ -59,13 +61,21 @@ type AuthService struct {
 // NewAuthService creates a new authentication service. It refuses to start on any
 // configuration error: an unknown provider or role in a rule, an unreadable secret file, and
 // the rest that config.AuthConfig.Resolve and the role checks reject.
-func NewAuthService(cfg *config.AuthConfig, opts ...Option) (*AuthService, error) {
-	if cfg == nil {
-		return nil, fmt.Errorf("auth config is required")
-	}
+func NewAuthService(cfg *config.AuthConfig, opts ...Option) (_ *AuthService, err error) {
 	var o serviceOptions
 	for _, opt := range opts {
 		opt(&o)
+	}
+	// The store (one passed with WithStorage, or the bolt file once opened) is closed on any
+	// failure.
+	storage := o.storage
+	defer func() {
+		if err != nil && storage != nil {
+			storage.Close()
+		}
+	}()
+	if cfg == nil {
+		return nil, fmt.Errorf("auth config is required")
 	}
 
 	// Validate before opening storage, so a bad entry fails startup without leaving the database
@@ -97,14 +107,16 @@ func NewAuthService(cfg *config.AuthConfig, opts ...Option) (*AuthService, error
 		byName[p.Name] = prov
 	}
 
-	storage, err := NewBoltStorage(cfg.Storage.DBPath)
-	if err != nil {
-		bg.Close()
-		return nil, fmt.Errorf("failed to create storage: %w", err)
+	if storage == nil {
+		bolt, err := NewBoltStorage(cfg.Storage.DBPath)
+		if err != nil {
+			bg.Close()
+			return nil, fmt.Errorf("failed to create storage: %w", err)
+		}
+		storage = bolt
 	}
 	if err := checkStoredIssuers(storage, resolved.Providers); err != nil {
 		bg.Close()
-		storage.Close()
 		return nil, err
 	}
 
@@ -146,7 +158,6 @@ func NewAuthService(cfg *config.AuthConfig, opts ...Option) (*AuthService, error
 		})
 		if err != nil {
 			svc.bg.Close()
-			svc.storage.Close()
 			return nil, fmt.Errorf("failed to store static client %s: %w", client.ClientID, err)
 		}
 	}
@@ -333,22 +344,27 @@ func verifySecret(secret, hashedSecret string) bool {
 }
 
 // authenticateClient authenticates the client presenting itself at the token endpoint.
-// It returns an empty string on success, or a human-readable error_description otherwise
-// (mapped to an OAuth "invalid_client" error by the caller).
+// It returns empty strings on success, and otherwise the OAuth error code for the token
+// endpoint to answer with ("invalid_client", or "temporarily_unavailable" when the store
+// could not be read) and a human-readable error_description.
 //
 // A client registered with a stored secret is confidential (client_secret_post) and MUST
 // present the matching secret. A client with no stored secret is public and authenticates
 // by PKCE alone (verified separately, per grant), so an empty stored secret is not a
 // bypass — it is the marker of a public client.
-func (svc *AuthService) authenticateClient(ctx context.Context, clientID, clientSecret string) string {
+func (svc *AuthService) authenticateClient(ctx context.Context, clientID, clientSecret string) (errCode, description string) {
 	client, err := svc.storage.GetClient(ctx, clientID)
-	if err != nil || client == nil {
-		return "Unknown client"
+	if err != nil && !errors.Is(err, ErrClientNotFound) {
+		logging.Error("token endpoint: reading the client failed", "error", err)
+		return "temporarily_unavailable", storeUnavailableMessage
+	}
+	if client == nil || err != nil {
+		return "invalid_client", "Unknown client"
 	}
 	if client.ClientSecret != "" && !verifySecret(clientSecret, client.ClientSecret) {
-		return "Invalid client credentials"
+		return "invalid_client", "Invalid client credentials"
 	}
-	return ""
+	return "", ""
 }
 
 // validateRedirectURI checks if a redirect URI matches one of the registered URIs

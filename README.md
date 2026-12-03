@@ -163,7 +163,7 @@ rationale, the hard-cutover decisions, and a worked wire-to-Go-types example.
 ## Using this library from another project
 
 ```bash
-go get github.com/spirilis/generic-go-mcp@v0.13.1
+go get github.com/spirilis/generic-go-mcp@v0.13.2
 ```
 
 ## Quick Start
@@ -242,6 +242,7 @@ generic-go-mcp/
 ├── config/               # Configuration loading (YAML, env vars, secrets)
 ├── logging/              # Structured logging with multiple levels
 ├── auth/                 # OAuth 2.1 authorization server: GitHub and OIDC sign-in, access rules, roles
+│   └── storagetest/      # Conformance suite for a custom auth.Storage (WithStorage)
 ├── transport/            # Transport abstractions (stdio, UNIX socket, Streamable HTTP)
 ├── mcp/                  # MCP protocol implementation (JSON-RPC 2.0)
 ├── compat/               # Optional legacy (2025-11-25 and earlier) compatibility overlay
@@ -674,6 +675,76 @@ go func() {
 	}
 }()
 ```
+
+#### A shared store (several replicas)
+
+The bbolt file belongs to one process, so two replicas cannot share it. To run several, implement
+`auth.Storage` on a shared database and pass it with `auth.WithStorage`; `auth.storage.dbPath` is
+then ignored:
+
+```go
+store, err := pgstore.Open(ctx, dsn) // your auth.Storage
+if err != nil {
+	return err
+}
+authService, err := auth.NewAuthService(cfg.Auth, auth.WithStorage(store))
+```
+
+The service owns the store from that call: a failed `NewAuthService` closes it, and so does
+`AuthService.Close`. `CompactStore` returns `auth.ErrCompactUnsupported` for a store without a
+`Compact` method.
+
+What the package relies on is written on the `Storage` interface. In short:
+
+- Every `Store*` is an upsert, and every `Delete*` of a missing key returns nil.
+- A `Get*` miss returns a nil record and the sentinel itself, unwrapped: `ErrTokenNotFound` (codes,
+  access and refresh tokens), `ErrClientNotFound`, `ErrUserNotFound`, `ErrSessionNotFound`.
+  `TakePendingConsent` returns `ErrConsentNotFound`, `ErrConsentExpired` (and deletes the record)
+  or `ErrConsentBindingMismatch` (and keeps it), in that order.
+- **Any other error means "the store could not answer"**: at `/mcp` and `/token` clients are told
+  to retry (see "Upgrading to v0.13.2"). Don't return a not-found sentinel for a failed query.
+- `Get*` returns expired records as they are. The callers check expiry.
+
+Two optional interfaces matter:
+
+- **`auth.Sweeper`** (`Sweep(ctx, now, unusedClientAge) (int, error)`). The service calls it at
+  start, every ten minutes and before `CompactStore`. It deletes expired auth requests, pending
+  consents, codes, and access and refresh tokens (a zero `ExpiresAt` never expires), then the
+  non-static clients created more than `unusedClientAge` ago that no surviving record or consent
+  names. **Without it nothing is ever removed, and `/register` refuses new clients once 2000
+  self-registered ones have piled up.** With several replicas each one sweeps, so make it safe to
+  run concurrently (one transaction, or idempotent deletes).
+- **`auth.UserIterator`** (`ForEachUser(ctx, fn)`). It lets startup refuse a provider whose
+  issuer changed (see "Upgrading to v0.12.0"). Without it the check is skipped, with a warning.
+
+`auth/storagetest` checks an implementation against all of this. It is an ordinary package, so
+your module can import it:
+
+```go
+func TestConformance(t *testing.T) {
+	storagetest.Run(t, func(t *testing.T) auth.Storage {
+		return newEmptyStore(t) // a fresh, empty store for each subtest; Run closes it
+	})
+}
+```
+
+It needs times kept to the microsecond, accepts times returned in another location, and treats a
+nil slice and an empty one alike. Run it with `-race` too: one subtest overlaps writes and reads.
+
+#### Upgrading to v0.13.2
+
+- **A store outage is now a 503, not a lost grant.** Before, any error from the store read as "not
+  there". `/mcp` answered 401, and the token endpoint answered `invalid_grant` (or `invalid_client`),
+  which makes a client throw its refresh token away. Now only the not-found sentinels mean "gone".
+  Any other error from reading the token, user or client is answered with HTTP 503:
+  - at `/mcp`, `{"error":"temporarily_unavailable"}` without `WWW-Authenticate`;
+  - at `/token`, the OAuth error `temporarily_unavailable`.
+
+  The authorization code or refresh token is not consumed, so the client can retry. Expired tokens
+  are still 401 / `invalid_grant`. `TokenService.ValidateAccessToken` returns the store's error as
+  it is, so callers can tell it from `ErrTokenNotFound` and `ErrTokenExpired` with `errors.Is`.
+- New: `auth.WithStorage`, `auth.Sweeper`, `auth.UserIterator`,
+  `(*BoltStorage).ForEachUser` and the `auth/storagetest` package (see "A shared store").
 
 
 ## Documentation

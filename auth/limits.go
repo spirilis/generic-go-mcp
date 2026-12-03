@@ -77,14 +77,9 @@ func (svc *AuthService) dynamicClientCount(ctx context.Context) (int, error) {
 	return n, nil
 }
 
-// sweeper is implemented by stores that can drop expired records.
-type sweeper interface {
-	Sweep(ctx context.Context, now time.Time, unusedClientAge time.Duration) (int, error)
-}
-
 // startSweeper removes expired records now and then every sweepInterval, until stop is closed.
 func (svc *AuthService) startSweeper() {
-	sw, ok := svc.storage.(sweeper)
+	sw, ok := svc.storage.(Sweeper)
 	if !ok {
 		return
 	}

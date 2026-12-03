@@ -233,13 +233,19 @@ func (svc *AuthService) handleAuthCodeGrant(w http.ResponseWriter, r *http.Reque
 	// Authenticate the client. A client registered with a secret (confidential,
 	// client_secret_post) MUST present the matching secret; a public client — one with no
 	// stored secret — relies on PKCE alone.
-	if rerr := svc.authenticateClient(r.Context(), clientID, clientSecret); rerr != "" {
-		svc.tokenError(w, "invalid_client", rerr)
+	if errCode, desc := svc.authenticateClient(r.Context(), clientID, clientSecret); errCode != "" {
+		svc.tokenError(w, errCode, desc)
 		return
 	}
 
-	// Get authorization code
+	// Get authorization code. Only a missing code is invalid_grant: when the store cannot
+	// answer, the code is not consumed and the client may retry.
 	authCode, err := svc.storage.GetAuthCode(r.Context(), code)
+	if err != nil && !errors.Is(err, ErrTokenNotFound) {
+		logging.Error("code grant: reading the authorization code failed", "error", err)
+		svc.tokenError(w, "temporarily_unavailable", storeUnavailableMessage)
+		return
+	}
 	if err != nil || authCode == nil {
 		svc.tokenError(w, "invalid_grant", "Invalid authorization code")
 		return
@@ -313,13 +319,19 @@ func (svc *AuthService) handleRefreshTokenGrant(w http.ResponseWriter, r *http.R
 	clientSecret := r.FormValue("client_secret")
 
 	// Authenticate the client before honoring the refresh (see handleAuthCodeGrant).
-	if rerr := svc.authenticateClient(r.Context(), clientID, clientSecret); rerr != "" {
-		svc.tokenError(w, "invalid_client", rerr)
+	if errCode, desc := svc.authenticateClient(r.Context(), clientID, clientSecret); errCode != "" {
+		svc.tokenError(w, errCode, desc)
 		return
 	}
 
-	// Get refresh token
+	// Get refresh token. Only a missing token is invalid_grant, which makes the client discard
+	// it; when the store cannot answer, the client keeps it and retries.
 	refreshToken, err := svc.storage.GetRefreshToken(r.Context(), refreshTokenStr)
+	if err != nil && !errors.Is(err, ErrTokenNotFound) {
+		logging.Error("refresh grant: reading the refresh token failed", "error", err)
+		svc.tokenError(w, "temporarily_unavailable", storeUnavailableMessage)
+		return
+	}
 	if err != nil || refreshToken == nil {
 		svc.tokenError(w, "invalid_grant", "Invalid refresh token")
 		return
@@ -344,7 +356,7 @@ func (svc *AuthService) handleRefreshTokenGrant(w http.ResponseWriter, r *http.R
 	user, err := svc.storage.GetUser(r.Context(), refreshToken.UserID)
 	if err != nil && !errors.Is(err, ErrUserNotFound) {
 		logging.Error("refresh grant: reading the user failed", "error", err)
-		svc.tokenError(w, "server_error", "Failed to issue tokens")
+		svc.tokenError(w, "temporarily_unavailable", storeUnavailableMessage)
 		return
 	}
 	if user == nil || err != nil {

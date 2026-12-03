@@ -480,7 +480,7 @@ func TestRegistrationPublicClient(t *testing.T) {
 		t.Errorf("public registration response = %v", pub)
 	}
 	id := pub["client_id"].(string)
-	if msg := svc.authenticateClient(context.Background(), id, ""); msg != "" {
+	if _, msg := svc.authenticateClient(context.Background(), id, ""); msg != "" {
 		t.Errorf("public client without a secret at /token: %q", msg)
 	}
 
@@ -492,10 +492,10 @@ func TestRegistrationPublicClient(t *testing.T) {
 	if conf["token_endpoint_auth_method"] != "client_secret_post" || conf["client_secret"] == "" || conf["client_secret"] == nil {
 		t.Fatalf("default registration response = %v", conf)
 	}
-	if msg := svc.authenticateClient(context.Background(), conf["client_id"].(string), ""); msg == "" {
+	if _, msg := svc.authenticateClient(context.Background(), conf["client_id"].(string), ""); msg == "" {
 		t.Error("a confidential client passed /token's check without its secret")
 	}
-	if msg := svc.authenticateClient(context.Background(), conf["client_id"].(string), conf["client_secret"].(string)); msg != "" {
+	if _, msg := svc.authenticateClient(context.Background(), conf["client_id"].(string), conf["client_secret"].(string)); msg != "" {
 		t.Errorf("confidential client with its secret: %q", msg)
 	}
 }

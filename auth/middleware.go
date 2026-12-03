@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -45,20 +46,33 @@ func (svc *AuthService) Middleware(next http.Handler) http.Handler {
 		tokenStr := parts[1]
 
 		// Validate token
+		// Only a token the store does not have, or one that has expired, is a 401: that makes
+		// the client refresh or sign in again. A store that cannot answer is a 503, so the
+		// client retries with the token it has.
 		accessToken, err := svc.tokenService.ValidateAccessToken(tokenStr)
 		if err != nil {
-			if err == ErrTokenExpired {
+			switch {
+			case errors.Is(err, ErrTokenExpired):
 				logging.Debug("Auth failed: token expired", "remote_addr", r.RemoteAddr)
 				svc.unauthorized(w, "Access token expired")
-			} else {
+			case errors.Is(err, ErrTokenNotFound):
 				logging.Debug("Auth failed: invalid token", "remote_addr", r.RemoteAddr, "error", err)
 				svc.unauthorized(w, "Invalid access token")
+			default:
+				logging.Error("Auth failed: reading the access token failed", "remote_addr", r.RemoteAddr, "error", err)
+				svc.unavailable(w)
 			}
 			return
 		}
 
 		// Get user
 		user, err := svc.storage.GetUser(r.Context(), accessToken.UserID)
+		if err != nil && !errors.Is(err, ErrUserNotFound) {
+			logging.Error("Auth failed: reading the user failed", "user_id", accessToken.UserID,
+				"remote_addr", r.RemoteAddr, "error", err)
+			svc.unavailable(w)
+			return
+		}
 		if err != nil || user == nil {
 			logging.Debug("Auth failed: user not found", "user_id", accessToken.UserID, "remote_addr", r.RemoteAddr)
 			svc.unauthorized(w, "User not found")
@@ -111,6 +125,17 @@ func (svc *AuthService) unauthorized(w http.ResponseWriter, message string) {
 	json.NewEncoder(w).Encode(map[string]string{
 		"error":             "invalid_token",
 		"error_description": message,
+	})
+}
+
+// unavailable sends a 503 response for a request the auth store could not serve. It carries no
+// WWW-Authenticate: the token may be perfectly good, and a client must not start a new sign-in.
+func (svc *AuthService) unavailable(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusServiceUnavailable)
+	json.NewEncoder(w).Encode(map[string]string{
+		"error":             "temporarily_unavailable",
+		"error_description": storeUnavailableMessage,
 	})
 }
 

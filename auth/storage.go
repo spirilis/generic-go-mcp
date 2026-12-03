@@ -11,7 +11,19 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
-// Storage defines the interface for persisting auth data
+// Storage defines the interface for persisting auth data. BoltStorage is the library's own;
+// WithStorage plugs in another, and auth/storagetest checks one against the contract below.
+//
+// Every Store method is an upsert (storing a key again replaces the record), and deleting a
+// missing key is not an error. A Get that finds nothing returns a nil record and the sentinel
+// itself, not wrapped: ErrTokenNotFound for codes and tokens, ErrClientNotFound,
+// ErrUserNotFound, ErrSessionNotFound (also from UpdateSessionLastUsed). GetAuthRequest
+// returns some non-nil error. Gets return expired records as they are; the callers check
+// expiry. Any other error means the store could not answer: Middleware and the token endpoint
+// report it as a temporary outage (503, OAuth temporarily_unavailable) rather than as a revoked
+// grant, so a client keeps its refresh token through a database restart.
+//
+// A store should also implement Sweeper, and UserIterator if it can (see WithStorage).
 type Storage interface {
 	// Authorization codes
 	StoreAuthCode(ctx context.Context, code *AuthorizationCode) error
@@ -65,6 +77,34 @@ type Storage interface {
 	// Close
 	Close() error
 }
+
+// Sweeper is implemented by stores that can drop expired records. The service calls Sweep at
+// startup and every ten minutes, and before CompactStore. Sweep must delete, and count:
+//   - authorization requests, pending consents, authorization codes, and access and refresh
+//     tokens whose ExpiresAt is non-zero and before now (a zero ExpiresAt never expires);
+//   - then the clients that are not static (RegisteredClient.IsStatic), were created more than
+//     unusedClientAge before now, and are not in use. A client is in use when a record of those
+//     kinds that survived this sweep names it (ClientID, or Request.ClientID of a pending
+//     consent), or a user has consented to it (StoreConsent).
+//
+// It returns how many records it removed. A store without Sweep keeps everything, and
+// /register refuses new clients once 2000 self-registered ones have accumulated.
+type Sweeper interface {
+	Sweep(ctx context.Context, now time.Time, unusedClientAge time.Duration) (int, error)
+}
+
+// UserIterator is implemented by stores that can list their users. NewAuthService uses it to
+// refuse to start when stored users belong to a provider's former issuer; a store without it
+// skips that check. ForEachUser calls fn with every stored user, stopping at and returning fn's
+// first error. fn must not call back into the store (BoltStorage holds a read transaction).
+type UserIterator interface {
+	ForEachUser(ctx context.Context, fn func(*User) error) error
+}
+
+var (
+	_ Sweeper      = (*BoltStorage)(nil)
+	_ UserIterator = (*BoltStorage)(nil)
+)
 
 // BoltStorage implements Storage using BoltDB
 type BoltStorage struct {
@@ -358,9 +398,8 @@ func (s *BoltStorage) GetUserByIdentity(ctx context.Context, provider, issuer, s
 	return user, err
 }
 
-// forEachUser calls fn with every stored user, stopping at the first error. It is for startup
-// checks, not for the request path.
-func (s *BoltStorage) forEachUser(fn func(*User) error) error {
+// ForEachUser implements UserIterator. It is for startup checks, not for the request path.
+func (s *BoltStorage) ForEachUser(ctx context.Context, fn func(*User) error) error {
 	return s.view(func(tx *bolt.Tx) error {
 		return tx.Bucket([]byte(BucketUsers)).ForEach(func(key, data []byte) error {
 			var u User
