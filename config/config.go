@@ -104,9 +104,14 @@ type GitHubConfig struct {
 	ClientSecretFile string `yaml:"clientSecretFile,omitempty"` // Path to mounted secret file
 }
 
-// StorageConfig represents storage paths for persistence
+// StorageConfig says where tokens, clients, users and consents are kept.
 type StorageConfig struct {
-	DBPath string `yaml:"dbPath"` // Path to BoltDB file (e.g., "/var/lib/go-mcp/oauth.db")
+	// Type selects the store: "bolt" (the default, also when empty) is one bbolt file owned by
+	// a single process; "file" is a directory of small files that several replicas can share
+	// on a read-write-many volume.
+	Type   string `yaml:"type,omitempty"`
+	DBPath string `yaml:"dbPath"`        // Type bolt: path to the file (e.g., "/var/lib/go-mcp/oauth.db")
+	Dir    string `yaml:"dir,omitempty"` // Type file: the directory (e.g., "/var/lib/go-mcp/oauth")
 }
 
 // AllowlistConfig defines who is authorized to use the MCP server

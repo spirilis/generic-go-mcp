@@ -18,3 +18,13 @@ func TestBoltStorageConformance(t *testing.T) {
 		return s
 	})
 }
+
+func TestFileStorageConformance(t *testing.T) {
+	storagetest.Run(t, func(t *testing.T) auth.Storage {
+		s, err := auth.NewFileStorage(filepath.Join(t.TempDir(), "auth"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	})
+}

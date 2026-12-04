@@ -11,7 +11,8 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
-// Storage defines the interface for persisting auth data. BoltStorage is the library's own;
+// Storage defines the interface for persisting auth data. The library has two: BoltStorage
+// (one file, one process; the default) and FileStorage (a directory several replicas share).
 // WithStorage plugs in another, and auth/storagetest checks one against the contract below.
 //
 // Every Store method is an upsert (storing a key again replaces the record), and deleting a

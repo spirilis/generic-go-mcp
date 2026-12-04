@@ -58,6 +58,21 @@ type AuthService struct {
 	stopSweep, sweepDone chan struct{}
 }
 
+// openConfiguredStorage opens the store auth.storage names.
+func openConfiguredStorage(cfg config.StorageConfig) (Storage, error) {
+	switch cfg.Type {
+	case "", "bolt":
+		return NewBoltStorage(cfg.DBPath)
+	case "file":
+		if cfg.Dir == "" {
+			return nil, fmt.Errorf(`auth.storage.type "file" needs auth.storage.dir`)
+		}
+		return NewFileStorage(cfg.Dir)
+	default:
+		return nil, fmt.Errorf(`unknown auth.storage.type %q (want "bolt" or "file")`, cfg.Type)
+	}
+}
+
 // NewAuthService creates a new authentication service. It refuses to start on any
 // configuration error: an unknown provider or role in a rule, an unreadable secret file, and
 // the rest that config.AuthConfig.Resolve and the role checks reject.
@@ -108,12 +123,12 @@ func NewAuthService(cfg *config.AuthConfig, opts ...Option) (_ *AuthService, err
 	}
 
 	if storage == nil {
-		bolt, err := NewBoltStorage(cfg.Storage.DBPath)
+		opened, err := openConfiguredStorage(cfg.Storage)
 		if err != nil {
 			bg.Close()
 			return nil, fmt.Errorf("failed to create storage: %w", err)
 		}
-		storage = bolt
+		storage = opened
 	}
 	if err := checkStoredIssuers(storage, resolved.Providers); err != nil {
 		bg.Close()

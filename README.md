@@ -163,7 +163,7 @@ rationale, the hard-cutover decisions, and a worked wire-to-Go-types example.
 ## Using this library from another project
 
 ```bash
-go get github.com/spirilis/generic-go-mcp@v0.13.2
+go get github.com/spirilis/generic-go-mcp@v0.14.0
 ```
 
 ## Quick Start
@@ -638,7 +638,8 @@ gets `client_secret_post` and a secret, returned once with `client_secret_expire
 
 #### Keeping the token store small
 
-The store is one bbolt file. The service sweeps expired records every ten minutes, but bbolt only
+This is about the default store, one bbolt file (the file store below has nothing to compact).
+The service sweeps expired records every ten minutes, but bbolt only
 reuses the pages that frees: the file never shrinks. Since `/register` and `/authorize` answer
 anyone, a burst of requests can leave the file large for good. `AuthService.CompactStore` gives
 the space back: it sweeps, copies the live data into a new file beside the store, and renames it
@@ -666,6 +667,9 @@ go func() {
 		case <-usr1:
 		}
 		res, err := authService.CompactStore(ctx)
+		if errors.Is(err, auth.ErrCompactUnsupported) {
+			return // the file store, or a store of your own: nothing to compact
+		}
 		if err != nil {
 			logging.Error("auth store compaction failed", "error", err)
 			continue
@@ -678,12 +682,50 @@ go func() {
 
 #### A shared store (several replicas)
 
-The bbolt file belongs to one process, so two replicas cannot share it. To run several, implement
-`auth.Storage` on a shared database and pass it with `auth.WithStorage`; `auth.storage.dbPath` is
-then ignored:
+The bbolt file belongs to one process, so two replicas cannot share it. There are two ways to run
+several.
+
+**The file store** needs nothing but a volume every replica mounts read-write (a
+`ReadWriteMany` PVC on NFS, CephFS or EFS). Select it in the config; `dbPath` is then ignored:
+
+```yaml
+auth:
+  storage:
+    type: file                      # "bolt" (the default) or "file"
+    dir: /var/lib/go-mcp/oauth      # created if missing; must be writable at startup
+```
+
+or in Go with `auth.WithStorage(store)` after `store, err := auth.NewFileStorage(dir)`. It is pure
+standard library: one small JSON file per record under `<dir>/<kind>/`, named by the SHA-256 of
+its key, files `0600` in directories `0700`.
+
+- **No locks, no daemon, no memory of its own.** A record is written to a temporary file and
+  renamed into place, so a reader on any replica sees the whole old record or the whole new one.
+  A consent is claimed by renaming its file away, which succeeds for exactly one caller.
+- **Every replica sweeps** expired records on the usual ten-minute timer; overlapping sweeps are
+  harmless. There is no file to compact: deleting a record frees its space, and `CompactStore`
+  returns `auth.ErrCompactUnsupported`, so skip that timer (or ignore that error).
+- **It is not a database.** Nothing spans two records: two writers of one key leave the last
+  one's, and a sweep can remove an unused client in the moment another replica starts an
+  authorization for it (that attempt fails and the client registers again). Each `/mcp` request
+  reads two small files and writes none, and `/register` reads every client record. That suits a store of
+  hundreds or a few thousand records, which is what an OAuth store for an MCP server is.
+- **On NFS, mount with `lookupcache=positive`** (or `none`). The default also caches "no such
+  file", so a replica that looked for a record before another replica wrote it can go on missing
+  it for up to a minute. Keys are random, so in practice this is a consent screen shown a second
+  time: one replica found no remembered consent, another stored the approval.
+- **Every replica must run as the same UID.** Files are `0600` in `0700` directories, so a
+  shared group (`fsGroup`) is not enough.
+
+This shares the OAuth store only. With several replicas also give every one the same
+`ServerConfig.RequestStateKey` (without it each process signs MRTR state with its own random
+key), and note that MCP Tasks keep their state in one process (see "Long-running tools").
+
+**Your own store.** For anything else, implement `auth.Storage` and pass it with
+`auth.WithStorage`:
 
 ```go
-store, err := pgstore.Open(ctx, dsn) // your auth.Storage
+store, err := mystore.Open(ctx, dsn) // your auth.Storage
 if err != nil {
 	return err
 }
@@ -730,6 +772,19 @@ func TestConformance(t *testing.T) {
 
 It needs times kept to the microsecond, accepts times returned in another location, and treats a
 nil slice and an empty one alike. Run it with `-race` too: one subtest overlaps writes and reads.
+
+#### Upgrading to v0.14.0
+
+Nothing to change: bbolt at `auth.storage.dbPath` is still the default, and `auth.Storage`,
+`auth.WithStorage` and the conformance suite are as they were.
+
+- New: the file store. `auth.storage.type: file` with `auth.storage.dir`, or
+  `auth.NewFileStorage(dir)` passed to `auth.WithStorage` (see "A shared store"). An unknown
+  `auth.storage.type`, or `file` without `dir`, fails `NewAuthService`.
+- Moving an existing server to it has no migration: the file store starts empty, so clients
+  register again and users sign in once more.
+- `CompactStore` returns `auth.ErrCompactUnsupported` for the file store. A compaction loop
+  should end on that error rather than log it.
 
 #### Upgrading to v0.13.2
 

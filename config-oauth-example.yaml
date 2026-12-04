@@ -28,6 +28,11 @@ auth:
     # Path to BoltDB file for storing OAuth tokens, sessions, and client registrations
     dbPath: "/var/lib/go-mcp/oauth.db"
 
+    # To run several replicas, keep the store as a directory of small files on a volume they
+    # all mount read-write (a ReadWriteMany PVC) instead. dbPath is then ignored.
+    # type: file
+    # dir: "/var/lib/go-mcp/oauth"
+
   # --- The legacy (v0.11 and earlier) form still works unchanged. ---------------------------
   # GitHub only, pass/fail, no roles. An empty allowlist admits every GitHub user (with a
   # warning); in the new form below, a provider with no rule admits nobody.

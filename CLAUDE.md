@@ -178,6 +178,10 @@ Implements authentication and authorization for HTTP/SSE mode.
   the README's "The consent screen".
 - Token persistence (BoltDB by default; `auth.WithStorage` plugs in any `auth.Storage`, checked
   by the `auth/storagetest` conformance suite. Optional `Sweeper` / `UserIterator` interfaces.)
+- `auth.FileStorage` (`auth/filestorage.go`, `auth.storage.type: file` + `dir`): a directory of
+  one-JSON-file-per-record that several replicas share on a read-write-many volume. No locks and
+  no in-memory state: atomic rename for writes, SHA-256 file names (a key is never a path), and
+  a rename as the once-only claim in `TakePendingConsent`. Standard library only (v0.14.0).
 - Store outages are 503 / `temporarily_unavailable`, never 401 / `invalid_grant`: only the
   not-found sentinels mean a token, client or user is gone (v0.13.2)
 - Session management

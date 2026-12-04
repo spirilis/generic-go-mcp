@@ -35,9 +35,10 @@ func WithRoles(roles ...Role) Option {
 }
 
 // WithStorage makes the service keep its tokens, clients, users and consents in s instead of
-// the bbolt file at auth.storage.dbPath, which is then ignored. Use it to share one store
-// between replicas (a SQL database, say); the auth/storagetest package checks an
-// implementation against the contract this package relies on.
+// the store auth.storage configures, which is then ignored. Use it to share one store between
+// replicas: NewFileStorage on a read-write-many volume, or an implementation of your own (a
+// SQL database, say), which the auth/storagetest package checks against the contract this
+// package relies on.
 //
 // The service owns s from the call to NewAuthService: if NewAuthService returns an error it
 // has closed s, and otherwise AuthService.Close closes it. Either way s is closed exactly once.

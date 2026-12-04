@@ -1,3 +1,27 @@
+# A file-based auth store for several replicas (2026-12-04) — DONE, v0.14.0
+
+Ask (user): keep the pluggable `auth.Storage` driver, but add a filesystem store usable on a
+read-write-many volume, so multi-pod deployments do not need Postgres.
+
+- [x] `auth.FileStorage` / `NewFileStorage(dir)` (`auth/filestorage.go`): one JSON file per
+      record, temp file + rename, SHA-256 file names, rename as the consent claim. Implements
+      `Sweeper` and `UserIterator`. No new dependency.
+- [x] Config: `auth.storage.type` (`bolt` default, `file`) and `auth.storage.dir`; an unknown
+      type or a missing dir fails `NewAuthService`.
+- [x] Tests: `storagetest.Run` conformance; two instances on one directory (cross-replica reads,
+      once-only consent claim, untorn concurrent upserts, overlapping sweeps, stale temp files);
+      path-shaped keys; two `AuthService`s redeeming each other's codes and tokens. All `-race`.
+- [x] Docs: README "A shared store", `config-oauth-example.yaml`, CLAUDE.md.
+
+## Review
+
+- `WithStorage` and the `Storage` contract are unchanged. The repo never shipped Postgres; the
+  README only used it as the example of a custom store.
+- Not tested on a real NFS/CephFS mount (only a local filesystem). The NFS-specific parts
+  (ESTALE retry, the `lookupcache=positive` advice) are from reasoning, not from a run.
+- Left alone: Get-then-Delete of codes and refresh tokens in `handlers.go` is not atomic on any
+  store, bolt included.
+
 # Audit of the v0.13.0 Tasks work, and its fixes (2026-11-30) — DONE (uncommitted, untagged)
 
 Ask (user): audit the new Tasks code for memory leaks, corner cases that could break things
