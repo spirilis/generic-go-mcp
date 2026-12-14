@@ -284,6 +284,19 @@ func TestGetExitsWhenSessionTerminated(t *testing.T) {
 	}
 }
 
+// A legacy session id is a bearer credential for its session: debug logs name only a prefix.
+// (Capturing the log line itself would swap logging's package-global logger, which races
+// with goroutines other tests leave behind.)
+func TestShortSessionIDRedacts(t *testing.T) {
+	const id = "0123456789abcdef0123456789abcdef"
+	if got := shortSessionID(id); strings.Contains(got, id) || !strings.HasPrefix(got, id[:8]) || len(got) > 12 {
+		t.Errorf("shortSessionID(%q) = %q", id, got)
+	}
+	if got := shortSessionID("sess-1"); got != "sess-1" {
+		t.Errorf("shortSessionID(short) = %q", got)
+	}
+}
+
 func TestGetUnknownSession404s(t *testing.T) {
 	fake := newFakeLegacySessions()
 	tr := newTestTransportWithLegacySessions(&fakeHandler{}, fake)
@@ -356,5 +369,46 @@ func TestLegacyErrorsAnswer200(t *testing.T) {
 	req.Header.Set(MethodHeader, "prompts/list")
 	if resp := doRequest(tr, req); resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("modern error status = %d, want 404", resp.StatusCode)
+	}
+}
+
+// callerBoundSessions is a fake whose sessions are visible only through the caller-aware
+// methods, as with compat's store when another principal asks.
+type callerBoundSessions struct {
+	*fakeLegacySessions
+	sawCtx bool
+}
+
+func (c *callerBoundSessions) KnownForCaller(ctx context.Context, id string) bool {
+	c.sawCtx = ctx != nil
+	return false
+}
+
+func (c *callerBoundSessions) TerminateForCaller(ctx context.Context, id string) bool {
+	c.sawCtx = ctx != nil
+	return false
+}
+
+func (c *callerBoundSessions) DoneForCaller(ctx context.Context, id string) (<-chan struct{}, bool) {
+	c.sawCtx = ctx != nil
+	return nil, false
+}
+
+// A store that binds sessions to callers is asked with the request's context: the context-free
+// methods would see a session the caller may not use.
+func TestLegacySessionsForCallerIsPreferred(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodDelete} {
+		fake := &callerBoundSessions{fakeLegacySessions: newFakeLegacySessions()}
+		fake.add("sess-1") // known to the context-free methods
+		tr := newTestTransportWithLegacySessions(&fakeHandler{}, fake)
+
+		req := httptest.NewRequest(method, "/mcp", nil)
+		req.Header.Set(SessionIDHeader, "sess-1")
+		if resp := doRequest(tr, req); resp.StatusCode != http.StatusNotFound {
+			t.Errorf("%s: status = %d, want 404 from the caller-aware method", method, resp.StatusCode)
+		}
+		if !fake.sawCtx {
+			t.Errorf("%s: the caller-aware method was not used", method)
+		}
 	}
 }

@@ -56,6 +56,9 @@ type AuthService struct {
 
 	// stopSweep ends the background sweep of expired records; sweepDone closes when it has.
 	stopSweep, sweepDone chan struct{}
+
+	// pressure throttles the sweep /register runs at the client cap.
+	pressure pressureSweep
 }
 
 // openConfiguredStorage opens the store auth.storage names.
@@ -156,7 +159,11 @@ func NewAuthService(cfg *config.AuthConfig, opts ...Option) (_ *AuthService, err
 	// server, so make them loud rather than silent.
 	access.warn(resolved)
 
-	// Initialize static clients from config
+	// Initialize static clients from config, after removing the ones config no longer lists.
+	if err := svc.removeUnlistedConfigClients(context.Background(), cfg.Clients); err != nil {
+		svc.bg.Close()
+		return nil, err
+	}
 	for _, client := range cfg.Clients {
 		svc.trustedClients[client.ClientID] = true
 		err := svc.storage.StoreClient(context.Background(), &RegisteredClient{
@@ -169,6 +176,7 @@ func NewAuthService(cfg *config.AuthConfig, opts ...Option) (_ *AuthService, err
 			ResponseTypes:           []string{"code"},
 			TokenEndpointAuthMethod: "client_secret_post",
 			IsStatic:                true,
+			Source:                  ClientSourceConfig,
 			CreatedAt:               time.Now(),
 		})
 		if err != nil {
@@ -265,19 +273,31 @@ type RefreshToken struct {
 
 // RegisteredClient represents an OAuth client (dynamic or static)
 type RegisteredClient struct {
-	ClientID                string    `json:"client_id"`
-	ClientSecret            string    `json:"client_secret,omitempty"` // Hashed
-	ClientName              string    `json:"client_name"`
-	ClientURI               string    `json:"client_uri,omitempty"`
-	LogoURI                 string    `json:"logo_uri,omitempty"`
-	RedirectURIs            []string  `json:"redirect_uris"`
-	Scopes                  []string  `json:"scope,omitempty"`
-	GrantTypes              []string  `json:"grant_types,omitempty"`
-	ResponseTypes           []string  `json:"response_types,omitempty"`
-	TokenEndpointAuthMethod string    `json:"token_endpoint_auth_method,omitempty"`
-	IsStatic                bool      `json:"is_static"` // True if from config or admin endpoint
-	CreatedAt               time.Time `json:"created_at"`
+	ClientID                string   `json:"client_id"`
+	ClientSecret            string   `json:"client_secret,omitempty"` // Hashed
+	ClientName              string   `json:"client_name"`
+	ClientURI               string   `json:"client_uri,omitempty"`
+	LogoURI                 string   `json:"logo_uri,omitempty"`
+	RedirectURIs            []string `json:"redirect_uris"`
+	Scopes                  []string `json:"scope,omitempty"`
+	GrantTypes              []string `json:"grant_types,omitempty"`
+	ResponseTypes           []string `json:"response_types,omitempty"`
+	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method,omitempty"`
+	IsStatic                bool     `json:"is_static"` // True if from config or admin endpoint
+	// Source says where a static client came from: ClientSourceConfig or ClientSourceAdmin.
+	// Empty for self-registered clients, and for static clients stored before v0.14.1.
+	Source    string    `json:"source,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 }
+
+// Values of RegisteredClient.Source.
+const (
+	// ClientSourceConfig marks a client from auth.clients. At startup, one no longer listed
+	// there is deleted.
+	ClientSourceConfig = "config"
+	// ClientSourceAdmin marks a client made through POST /admin/clients.
+	ClientSourceAdmin = "admin"
+)
 
 // AuthSession ties MCP sessions to authenticated users
 type AuthSession struct {
@@ -390,4 +410,35 @@ func (svc *AuthService) validateRedirectURI(client *RegisteredClient, redirectUR
 		}
 	}
 	return false
+}
+
+// removeUnlistedConfigClients deletes the clients an earlier start stored from auth.clients that
+// the configuration no longer lists: removing a client from the file must revoke it, or its
+// secret keeps working. A static client stored before Source existed cannot be told apart from
+// one made through /admin/clients, so it is kept, and named in a warning.
+func (svc *AuthService) removeUnlistedConfigClients(ctx context.Context, listed []config.StaticClient) error {
+	want := make(map[string]bool, len(listed))
+	for _, c := range listed {
+		want[c.ClientID] = true
+	}
+	clients, err := svc.storage.ListClients(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to list stored clients: %w", err)
+	}
+	for _, c := range clients {
+		if !c.IsStatic || want[c.ClientID] {
+			continue
+		}
+		switch c.Source {
+		case ClientSourceConfig:
+			if err := svc.storage.DeleteClient(ctx, c.ClientID); err != nil && !errors.Is(err, ErrClientNotFound) {
+				return fmt.Errorf("failed to remove client %s, no longer in auth.clients: %w", c.ClientID, err)
+			}
+			logging.Info("removed a client no longer listed in auth.clients", "client_id", c.ClientID)
+		case "":
+			logging.Warn("a static client predates source tracking and is not in auth.clients; "+
+				"if config made it, delete it with DELETE /admin/clients/{id}", "client_id", c.ClientID)
+		}
+	}
+	return nil
 }

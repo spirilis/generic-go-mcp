@@ -3,7 +3,9 @@ package compat
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/spirilis/generic-go-mcp/mcp"
 	"github.com/spirilis/generic-go-mcp/transport"
@@ -20,6 +22,22 @@ type Config struct {
 	// _meta."io.modelcontextprotocol/serverInfo" — every mcp.Server response does, so this
 	// is a fallback for a hand-rolled inner transport.MessageHandler, not the common case.
 	ServerInfo mcp.Implementation
+
+	// PrincipalFromContext extracts an opaque identifier for the caller (e.g. an
+	// authenticated user id) from a request's context, the same function as
+	// mcp.ServerConfig.PrincipalFromContext. A legacy session is bound to the principal that
+	// ran its initialize: a request from anyone else naming that session id is treated
+	// exactly like one naming an unknown session, and session-cap eviction never removes
+	// another principal's session. Nil means every caller is the same anonymous principal,
+	// which is right for stdio/UNIX and for HTTP without auth.
+	PrincipalFromContext func(ctx context.Context) string
+
+	// MaxSessionsPerPrincipal is one principal's share of the 256-session store when
+	// PrincipalFromContext is set: at it, the principal's least-recently-used session makes
+	// room for its next. 0 means 16. Raise it when many legacy clients share one identity
+	// (agents on one static token), or they evict each other's sessions in turn. It is
+	// clamped to 256.
+	MaxSessionsPerPrincipal int
 }
 
 // Overlay is a legacy-compatibility layer: it implements transport.MessageHandler,
@@ -44,7 +62,7 @@ var syntheticRequestID = json.RawMessage("1")
 // New wraps inner with a legacy-compatibility overlay. See the Overlay doc comment.
 func New(inner transport.MessageHandler, cfg Config) *Overlay {
 	o := &Overlay{inner: inner, cfg: cfg}
-	o.sessions = newSessionStore(inner, cfg.SessionTTL)
+	o.sessions = newSessionStore(inner, cfg.SessionTTL, cfg.PrincipalFromContext, cfg.MaxSessionsPerPrincipal)
 	return o
 }
 
@@ -80,7 +98,7 @@ func (o *Overlay) HandleMessage(ctx context.Context, data []byte, w transport.Re
 			// Required after a successful legacy handshake; carries no useful payload
 			// and, being a notification, expects no response. Just extends the
 			// session's idle TTL.
-			o.sessions.touch(o.sessionIDFromContext(ctx))
+			o.sessions.touch(ctx, o.sessionIDFromContext(ctx))
 		}
 		// No other legacy client-to-server notification is acted on.
 		return
@@ -109,6 +127,11 @@ func (o *Overlay) HandleMessage(ctx context.Context, data []byte, w transport.Re
 	}
 }
 
+// maxInitializeParamsBytes bounds a legacy initialize's params. A session outlives its
+// request, so without a bound each one could pin a whole request body (16 MiB over HTTP) in
+// memory for its TTL. Real handshakes are a few hundred bytes.
+const maxInitializeParamsBytes = 32 << 10
+
 // legacyInitializeParams is the params shape of a legacy "initialize" request.
 type legacyInitializeParams struct {
 	ProtocolVersion string                  `json:"protocolVersion"`
@@ -130,6 +153,14 @@ type legacyInitializeResult struct {
 // the exact bytes HandleMessage received, forwarded unchanged in the one case this
 // shortcuts to the inner handler directly.
 func (o *Overlay) handleInitialize(ctx context.Context, req transport.JSONRPCRequest, data []byte, w transport.ResponseWriter) {
+	if len(req.Params) > maxInitializeParamsBytes {
+		w.WriteMessage(transport.NewErrorResponse(req.ID, &transport.RPCError{
+			Code:    transport.InvalidParams,
+			Message: "initialize params exceed 32 KiB",
+		}))
+		return
+	}
+
 	var p legacyInitializeParams
 	if len(req.Params) > 0 {
 		_ = json.Unmarshal(req.Params, &p)
@@ -146,34 +177,51 @@ func (o *Overlay) handleInitialize(ctx context.Context, req transport.JSONRPCReq
 	}
 
 	negotiated := NegotiateVersion(p.ProtocolVersion)
-	caps := p.Capabilities
-	if caps == nil {
-		caps = &mcp.ClientCapabilities{}
+	// The session keeps only what is read later: capabilitiesToMeta forwards extensions and
+	// nothing else (roots, sampling and elicitation are deliberately dropped), and clientInfo
+	// is forwarded as _meta, bounded.
+	caps := &mcp.ClientCapabilities{}
+	if p.Capabilities != nil {
+		caps.Extensions = p.Capabilities.Extensions
 	}
+	clientInfo := boundedImplementation(p.ClientInfo)
 
 	sess := &legacySession{
+		principal:       o.sessions.principalOf(ctx),
 		protocolVersion: negotiated,
-		clientInfo:      p.ClientInfo,
+		clientInfo:      clientInfo,
 		capabilities:    caps,
 		createdAt:       time.Now(),
 		done:            make(chan struct{}),
 	}
-	if hs, ok := w.(transport.HeaderSetter); ok {
+	hs, isHTTP := w.(transport.HeaderSetter)
+	if isHTTP {
 		// A transport with response headers (Streamable HTTP): mint a real session id
 		// and hand it back so the client can carry it on every later request.
 		sess.id = newSessionID()
-		o.sessions.create(sess)
-		hs.SetResponseHeader(transport.SessionIDHeader, sess.id)
 	} else {
 		// stdio/UNIX: the connection is the process, so there is exactly one session,
 		// under the reserved empty-string key. Re-handshaking replaces it — a
 		// legitimate reset, not an error.
 		sess.id = stdioSessionKey
-		o.sessions.create(sess)
-		o.startImplicitListener(sess, w)
+	}
+	if err := o.sessions.create(sess); err != nil {
+		// Only when the store is full of other principals' sessions, all used within
+		// idleEvictAfter: no active session is taken to make room, so this caller waits
+		// for one to go idle.
+		w.WriteMessage(transport.NewErrorResponse(req.ID, &transport.RPCError{
+			Code:    transport.InternalError,
+			Message: "Too many legacy sessions; try again later",
+		}))
+		return
+	}
+	if isHTTP {
+		hs.SetResponseHeader(transport.SessionIDHeader, sess.id)
+	} else {
+		o.startImplicitListener(ctx, sess, w)
 	}
 
-	discoverBody := buildModernRequest(syntheticRequestID, "server/discover", json.RawMessage(`{}`), caps, p.ClientInfo)
+	discoverBody := buildModernRequest(syntheticRequestID, "server/discover", json.RawMessage(`{}`), caps, clientInfo)
 	bw := transport.NewBufferedResponseWriter()
 	o.inner.HandleMessage(ctx, discoverBody, bw)
 
@@ -189,13 +237,15 @@ func (o *Overlay) handleInitialize(ctx context.Context, req transport.JSONRPCReq
 // context — that context is cancelled the moment handleInitialize returns, long before
 // this goroutine's job is done.
 //
-// If the underlying connection ends without ever creating a replacement session (e.g. the
-// client process died without a clean shutdown), this goroutine outlives it until the
-// server process itself exits. That is consistent with this overlay's "no janitor
-// goroutine, sweep opportunistically on create" design, and harmless: a dead process
-// cannot leak beyond its own lifetime, and a live one still sweeps this session (and stops
-// this goroutine) once it goes idle past its TTL.
-func (o *Overlay) startImplicitListener(sess *legacySession, w transport.ResponseWriter) {
+// It also stops when the connection's input closes (transport.InputClosed). If the
+// connection ends some other way without ever creating a replacement session, this
+// goroutine outlives it until the server process itself exits. That is consistent with
+// this overlay's "no janitor goroutine, sweep opportunistically on create" design, and
+// harmless: a dead process cannot leak beyond its own lifetime, and a live one still
+// sweeps this session (and stops this goroutine) once it goes idle past its TTL.
+func (o *Overlay) startImplicitListener(initCtx context.Context, sess *legacySession, w transport.ResponseWriter) {
+	// The connection's end of input outlives the initialize request, unlike its context.
+	inputClosed := transport.InputClosed(initCtx)
 	go func() {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -203,11 +253,36 @@ func (o *Overlay) startImplicitListener(sess *legacySession, w transport.Respons
 			select {
 			case <-sess.done:
 				cancel()
+			case <-inputClosed:
+				cancel()
 			case <-ctx.Done():
 			}
 		}()
-		_ = o.sessions.StreamNotifications(ctx, sess.id, w)
+		_ = o.sessions.streamSession(ctx, sess, w)
 	}()
+}
+
+// boundedImplementation copies a client's clientInfo with each field cut to
+// maxClientInfoField bytes (on a rune boundary), since a session keeps it for its lifetime.
+func boundedImplementation(in *mcp.Implementation) *mcp.Implementation {
+	if in == nil {
+		return nil
+	}
+	// Cloned, so a long field does not pin the request's bytes behind a short slice.
+	return &mcp.Implementation{
+		Name:    strings.Clone(truncateUTF8(in.Name, maxClientInfoField)),
+		Version: strings.Clone(truncateUTF8(in.Version, maxClientInfoField)),
+	}
+}
+
+func truncateUTF8(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // buildInitializeResult derives a legacy initialize result from the inner server's raw
@@ -268,7 +343,7 @@ func (o *Overlay) buildInitializeResult(negotiated string, discoverResp []byte) 
 // registry) answers with -32601 through the inner handler, which passes straight through —
 // the same "unsupported" signal a legacy client would probe for.
 func (o *Overlay) forward(ctx context.Context, req transport.JSONRPCRequest, w transport.ResponseWriter) {
-	sess, ok := o.sessions.get(o.sessionIDFromContext(ctx))
+	sess, ok := o.sessions.get(ctx, o.sessionIDFromContext(ctx))
 
 	var caps *mcp.ClientCapabilities
 	var clientInfo *mcp.Implementation

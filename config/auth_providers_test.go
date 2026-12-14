@@ -432,3 +432,35 @@ func TestResolveGitHubAPIURLDefault(t *testing.T) {
 		}
 	}
 }
+
+// A misspelt key under auth: is dropped by the decoder. In the legacy form, dropping the
+// allowlist leaves it empty, which admits every GitHub account: that must stop startup, not just
+// log a warning a deployment may never read.
+func TestUnknownAuthKeyFailsWhenItWouldOpenTheServer(t *testing.T) {
+	for _, typo := range []string{
+		"allowList:\n    users: [octocat]",
+		"Allowlist:\n    users: [octocat]",
+		"Access:\n    rules: [{provider: github, users: [octocat]}]",
+	} {
+		a := authFromYAML(t, "auth:\n  enabled: true\n  github:\n    clientId: x\n  "+typo+"\n")
+		_, err := a.Resolve()
+		if err == nil {
+			t.Errorf("%q: Resolve succeeded; want an error naming the unknown key", strings.SplitN(typo, ":", 2)[0])
+			continue
+		}
+		if !strings.Contains(err.Error(), strings.SplitN(typo, ":", 2)[0]) {
+			t.Errorf("error %q does not name the key", err)
+		}
+	}
+}
+
+// An unknown key that opens nothing is reported but does not stop startup in this release.
+func TestUnknownAuthKeyIsReportedWhenHarmless(t *testing.T) {
+	a := authFromYAML(t, "auth:\n  enabled: true\n  github:\n    clientId: x\n    clientSecrt: y\n  allowlist:\n    users: [octocat]\n")
+	if got := a.UnknownKeys(); !reflect.DeepEqual(got, []string{"auth.github.clientSecrt"}) {
+		t.Errorf("UnknownKeys = %v, want [auth.github.clientSecrt]", got)
+	}
+	if _, err := a.Resolve(); err != nil {
+		t.Errorf("Resolve: %v; want success, the allowlist still restricts access", err)
+	}
+}

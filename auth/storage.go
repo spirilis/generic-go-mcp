@@ -72,6 +72,9 @@ type Storage interface {
 	// exactly once, and only for the browser that holds the matching binding cookie.
 	StorePendingConsent(ctx context.Context, pc *PendingConsent) error
 	TakePendingConsent(ctx context.Context, id, bindingHash string) (*PendingConsent, error)
+	// StoreConsent and HasConsent remember an approval. The service passes an opaque userID
+	// that also names the destination approved (user ID, U+001F, scheme and host), so a store
+	// must treat it as a plain string, not look it up as a user.
 	StoreConsent(ctx context.Context, userID, clientID string) error
 	HasConsent(ctx context.Context, userID, clientID string) (bool, error)
 

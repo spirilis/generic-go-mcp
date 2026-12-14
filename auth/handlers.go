@@ -436,11 +436,6 @@ func (svc *AuthService) handleClientRegistration(w http.ResponseWriter, r *http.
 		svc.registrationError(w, "invalid_client_metadata", problem)
 		return
 	}
-	if n, err := svc.dynamicClientCount(r.Context()); err != nil || n >= maxDynamicClients {
-		svc.registrationError(w, "server_error", "Too many registered clients; try again later")
-		return
-	}
-
 	// Validate required fields
 	if len(req.RedirectURIs) == 0 {
 		svc.registrationError(w, "invalid_redirect_uri", "redirect_uris is required")
@@ -451,6 +446,17 @@ func (svc *AuthService) handleClientRegistration(w http.ResponseWriter, r *http.
 			svc.registrationError(w, "invalid_redirect_uri", problem)
 			return
 		}
+	}
+
+	// Checked after the request is known to be valid, so an invalid one never costs a count or
+	// a sweep. At the cap, make room among registrations nobody ever used before refusing.
+	n, err := svc.dynamicClientCount(r.Context())
+	if err == nil && n >= maxDynamicClients && svc.relieveClientPressure(r.Context()) {
+		n, err = svc.dynamicClientCount(r.Context())
+	}
+	if err != nil || n >= maxDynamicClients {
+		svc.registrationError(w, "server_error", "Too many registered clients; try again later")
+		return
 	}
 
 	// Generate client credentials. A client asking for token_endpoint_auth_method "none" (which the
@@ -525,6 +531,12 @@ func (svc *AuthService) checkRegisteredRedirectURI(raw string) string {
 	switch strings.ToLower(u.Scheme) {
 	case "javascript", "data", "vbscript", "file", "blob", "about":
 		return fmt.Sprintf("redirect_uri scheme %q is not permitted", u.Scheme)
+	case "http", "https":
+		// A browser repairs https:///evil.example/cb into https://evil.example/cb, but Go
+		// reads no host in it, so the consent screen would name no destination.
+		if u.Host == "" || u.Opaque != "" {
+			return fmt.Sprintf("redirect_uri %q has no host", raw)
+		}
 	}
 	if len(svc.allowedRedirectHosts) > 0 && !svc.allowedRedirectHosts[strings.ToLower(u.Hostname())] {
 		return fmt.Sprintf("redirect_uri host %q is not permitted by this server's registration policy",

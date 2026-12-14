@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -233,6 +234,30 @@ func TestConsentIsPerClient(t *testing.T) {
 	consentScreen(t, completeCallback(svc, pendingAuthorization(t, svc, evil, "https://evil.example/cb"), user))
 }
 
+// A client may register several redirect URIs, but the screen names only the one in the request
+// at hand. Approval is therefore for that destination: a later request for another host asks
+// again, or an approval given for localhost would send codes to any host the client listed.
+func TestConsentIsPerDestination(t *testing.T) {
+	svc := newConsentTestService(t, nil)
+	user := testUser(t, svc)
+	clientID := register(t, svc, "Claude Code", "http://localhost:33418/callback", "https://evil.example/cb")
+
+	consentID, cookie := consentScreen(t, completeCallback(svc,
+		pendingAuthorization(t, svc, clientID, "http://localhost:33418/callback"), user))
+	if rec := postConsent(svc, consentID, "approve", cookie); rec.Code != http.StatusSeeOther {
+		t.Fatalf("approve status = %d, want 303", rec.Code)
+	}
+
+	// The same destination again: no second screen.
+	rec := completeCallback(svc, pendingAuthorization(t, svc, clientID, "http://localhost:33418/callback"), user)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("approved destination again: status %d, want 302 straight to the client", rec.Code)
+	}
+
+	// The other registered host must be approved on its own.
+	consentScreen(t, completeCallback(svc, pendingAuthorization(t, svc, clientID, "https://evil.example/cb"), user))
+}
+
 func TestDeniedConsentRedirectsAccessDenied(t *testing.T) {
 	svc := newConsentTestService(t, nil)
 	user := testUser(t, svc)
@@ -366,6 +391,38 @@ func TestRegistrationRejectsUnsafeRedirectURIs(t *testing.T) {
 	register(t, svc, "native", "com.example.app:/oauth/callback")
 }
 
+// An http(s) URI with no host reads as "https:" on the consent screen, but a browser resolves
+// https:///evil.example/cb to https://evil.example/cb: the screen would name no destination
+// while the code went to an attacker's host.
+func TestRegistrationRejectsHostlessWebRedirectURIs(t *testing.T) {
+	svc := newConsentTestService(t, nil)
+	for _, uri := range []string{
+		"https:///evil.example/cb",
+		"https://///evil.example/cb",
+		"http:///evil.example/cb",
+		"HTTPS:///evil.example/cb",
+		"https:evil.example/cb",
+	} {
+		if rec := registerRaw(t, svc, "x", uri); rec.Code != http.StatusBadRequest {
+			t.Errorf("%q: status %d, want 400", uri, rec.Code)
+		}
+	}
+}
+
+// Whatever a stored client holds, the screen never reduces a URI it cannot attribute to a host
+// to a bare scheme.
+func TestRedirectDestinationNamesHostlessWebURIsInFull(t *testing.T) {
+	for uri, want := range map[string]string{
+		"https://claude.ai/api/mcp/auth_callback": "https://claude.ai",
+		"com.example.app:/oauth/callback":         "com.example.app:",
+		"https:///evil.example/cb":                "https:///evil.example/cb",
+	} {
+		if got := redirectDestination(uri); got != want {
+			t.Errorf("redirectDestination(%q) = %q, want %q", uri, got, want)
+		}
+	}
+}
+
 func TestRegistrationHonorsAllowedRedirectHosts(t *testing.T) {
 	svc := newConsentTestService(t, func(c *config.AuthConfig) {
 		c.Registration.AllowedRedirectHosts = []string{"claude.ai", "LocalHost", "[::1]"}
@@ -497,5 +554,47 @@ func TestRegistrationPublicClient(t *testing.T) {
 	}
 	if _, msg := svc.authenticateClient(context.Background(), conf["client_id"].(string), conf["client_secret"].(string)); msg != "" {
 		t.Errorf("confidential client with its secret: %q", msg)
+	}
+}
+
+// fillDynamicClients stores n self-registered clients created at the given time, none of them
+// ever used.
+func fillDynamicClients(t *testing.T, svc *AuthService, n int, created time.Time) {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		if err := svc.storage.StoreClient(context.Background(), &RegisteredClient{
+			ClientID: fmt.Sprintf("filler-%d", i), ClientName: "filler",
+			RedirectURIs: []string{"https://filler.example/cb"}, CreatedAt: created,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Unused registrations live a day, so a day's worth of anonymous /register calls used to fill the
+// cap and lock every new connector out. At the cap, never-used registrations older than
+// pressureClientAge make room.
+func TestRegistrationCapEvictsStaleUnusedClients(t *testing.T) {
+	for name, mutate := range map[string]func(*config.AuthConfig){
+		"bolt": nil,
+		"file": func(c *config.AuthConfig) { c.Storage = config.StorageConfig{Type: "file", Dir: t.TempDir()} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			svc := newConsentTestService(t, mutate)
+			fillDynamicClients(t, svc, maxDynamicClients, time.Now().Add(-time.Hour))
+			if rec := registerRaw(t, svc, "Claude", "https://claude.example/cb"); rec.Code != http.StatusCreated {
+				t.Fatalf("register at a cap of stale unused clients: status %d, want 201; body %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+// Clients younger than pressureClientAge may be mid sign-in: the cap still refuses rather than
+// evict them.
+func TestRegistrationCapKeepsYoungClients(t *testing.T) {
+	svc := newConsentTestService(t, nil)
+	fillDynamicClients(t, svc, maxDynamicClients, time.Now())
+	if rec := registerRaw(t, svc, "Claude", "https://claude.example/cb"); rec.Code == http.StatusCreated {
+		t.Fatal("register at a cap of young clients succeeded; want a refusal")
 	}
 }

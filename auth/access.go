@@ -231,6 +231,10 @@ func compileAccess(res *config.ResolvedAuth, declared []Role, adminRole string) 
 
 // warn logs the startup warnings for configurations that are valid but easy to get wrong.
 func (ap *accessPolicy) warn(res *config.ResolvedAuth) {
+	if len(res.UnknownKeys) > 0 {
+		logging.Warn("auth: the configuration has keys nothing reads; check their spelling",
+			"keys", strings.Join(res.UnknownKeys, ", "))
+	}
 	ruled := make(map[string]bool)
 	for _, r := range ap.rules {
 		ruled[r.provider] = true

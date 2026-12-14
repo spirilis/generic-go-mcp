@@ -3,9 +3,11 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/spirilis/generic-go-mcp/logging"
 	"github.com/spirilis/generic-go-mcp/transport"
 )
 
@@ -39,28 +41,65 @@ func extractXMCPHeaderBindings(schema json.RawMessage) ([]xmcpHeaderBinding, *tr
 
 func walkXMCPProperties(props map[string]json.RawMessage, prefix []string, out *[]xmcpHeaderBinding) *transport.RPCError {
 	for name, raw := range props {
-		var prop struct {
-			XMCPHeader string                     `json:"x-mcp-header"`
-			Type       string                     `json:"type"`
-			Properties map[string]json.RawMessage `json:"properties"`
-		}
+		// Decode one keyword at a time, so a keyword this walker cannot read never hides
+		// the x-mcp-header next to it. A whole-struct decode once dropped the binding
+		// whenever "type" was an array such as ["string","null"].
+		var prop map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &prop); err != nil {
-			continue
+			continue // a boolean schema, say: it has no keywords, so no x-mcp-header
 		}
 		path := append(append([]string{}, prefix...), name)
-		if prop.XMCPHeader != "" {
-			if prop.Type == "number" {
-				return headerMismatchErr("x-mcp-header on %q: type \"number\" is not permitted", strings.Join(path, "."))
+		dotted := strings.Join(path, ".")
+
+		if rawHeader, ok := prop["x-mcp-header"]; ok {
+			var header string
+			if err := json.Unmarshal(rawHeader, &header); err != nil {
+				// No header name means no way to check the binding. Refuse every call
+				// rather than let the argument through unchecked.
+				return headerMismatchErr("x-mcp-header on %q: value is not a string", dotted)
 			}
-			*out = append(*out, xmcpHeaderBinding{path: path, header: transport.ParamHeaderPrefix + prop.XMCPHeader})
+			if header != "" {
+				types, ok := schemaTypes(prop["type"])
+				if !ok {
+					// The value is still compared as text, which is what a string
+					// binding does, so the header stays enforced.
+					logging.Warn("x-mcp-header property has an unreadable type; checking it as a string", "property", dotted)
+				}
+				if slices.Contains(types, "number") {
+					return headerMismatchErr("x-mcp-header on %q: type \"number\" is not permitted", dotted)
+				}
+				*out = append(*out, xmcpHeaderBinding{path: path, header: transport.ParamHeaderPrefix + header})
+			}
 		}
-		if len(prop.Properties) > 0 {
-			if err := walkXMCPProperties(prop.Properties, path, out); err != nil {
+
+		if rawProps, ok := prop["properties"]; ok {
+			var nested map[string]json.RawMessage
+			if err := json.Unmarshal(rawProps, &nested); err != nil {
+				logging.Warn("schema property has unreadable properties; x-mcp-header bindings beneath it are not checked", "property", dotted)
+				continue
+			}
+			if err := walkXMCPProperties(nested, path, out); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// schemaTypes reads a JSON Schema "type" keyword, which is a string or an array of
+// strings. ok is false when it is neither; an absent keyword is ok with no types.
+func schemaTypes(raw json.RawMessage) (types []string, ok bool) {
+	if len(raw) == 0 {
+		return nil, true
+	}
+	var one string
+	if err := json.Unmarshal(raw, &one); err == nil {
+		return []string{one}, true
+	}
+	if err := json.Unmarshal(raw, &types); err == nil {
+		return types, true
+	}
+	return nil, false
 }
 
 func lookupArgPath(args map[string]json.RawMessage, path []string) (json.RawMessage, bool) {

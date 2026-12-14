@@ -400,12 +400,12 @@ func (t *HTTPTransport) methodNotAllowed(w http.ResponseWriter) {
 // are honored by selecting on the request's own context and the session's Done channel.
 func (t *HTTPTransport) handleGet(w http.ResponseWriter, r *http.Request) {
 	sessionID := r.Header.Get(SessionIDHeader)
-	if sessionID == "" || !t.legacySessions.Known(sessionID) {
+	if sessionID == "" || !t.legacyKnown(r.Context(), sessionID) {
 		writeHTTPError(w, http.StatusNotFound, nil, InvalidRequest, "Session not found")
 		return
 	}
 
-	done, ok := t.legacySessions.Done(sessionID)
+	done, ok := t.legacyDone(r.Context(), sessionID)
 	if !ok {
 		// Ended between the Known check above and here — treat as never found.
 		writeHTTPError(w, http.StatusNotFound, nil, InvalidRequest, "Session not found")
@@ -430,15 +430,47 @@ func (t *HTTPTransport) handleGet(w http.ResponseWriter, r *http.Request) {
 	rw.startSSE()
 
 	if err := t.legacySessions.StreamNotifications(ctx, sessionID, rw); err != nil {
-		logging.Debug("legacy SSE stream ended", "session", sessionID, "error", err)
+		logging.Debug("legacy SSE stream ended", "session", shortSessionID(sessionID), "error", err)
 	}
+}
+
+// shortSessionID is how logs name a legacy session: its id is a bearer credential for the
+// legacyKnown, legacyDone and legacyTerminate ask the legacy session store, passing the
+// request's context when the store binds sessions to callers (LegacySessionsForCaller).
+func (t *HTTPTransport) legacyKnown(ctx context.Context, id string) bool {
+	if fc, ok := t.legacySessions.(LegacySessionsForCaller); ok {
+		return fc.KnownForCaller(ctx, id)
+	}
+	return t.legacySessions.Known(id)
+}
+
+func (t *HTTPTransport) legacyDone(ctx context.Context, id string) (<-chan struct{}, bool) {
+	if fc, ok := t.legacySessions.(LegacySessionsForCaller); ok {
+		return fc.DoneForCaller(ctx, id)
+	}
+	return t.legacySessions.Done(id)
+}
+
+func (t *HTTPTransport) legacyTerminate(ctx context.Context, id string) bool {
+	if fc, ok := t.legacySessions.(LegacySessionsForCaller); ok {
+		return fc.TerminateForCaller(ctx, id)
+	}
+	return t.legacySessions.Terminate(id)
+}
+
+// session, so never the whole of it.
+func shortSessionID(id string) string {
+	if len(id) > 8 {
+		return id[:8] + "…"
+	}
+	return id
 }
 
 // handleDelete implements legacy session teardown: DELETE /mcp, scoped to the session
 // named by the Mcp-Session-Id header. Only reachable when t.legacySessions is non-nil.
 func (t *HTTPTransport) handleDelete(w http.ResponseWriter, r *http.Request) {
 	sessionID := r.Header.Get(SessionIDHeader)
-	if sessionID == "" || !t.legacySessions.Terminate(sessionID) {
+	if sessionID == "" || !t.legacyTerminate(r.Context(), sessionID) {
 		writeHTTPError(w, http.StatusNotFound, nil, InvalidRequest, "Session not found")
 		return
 	}
@@ -549,12 +581,17 @@ func (t *HTTPTransport) validateHeaders(r *http.Request, req JSONRPCRequest) err
 		if err != nil {
 			return fmt.Errorf("invalid %s header encoding: %w", NameHeader, err)
 		}
-		bodyName := pp.Name
+		// Check the field the handler dispatches on, and only that one. Falling back from
+		// name to uri let a resources/read carry a "name" matching the header while the
+		// handler read a different uri.
+		var bodyName string
 		switch {
+		case req.Method == "resources/read":
+			bodyName = pp.URI
 		case strings.HasPrefix(req.Method, "tasks/"):
 			bodyName = pp.TaskID
-		case bodyName == "":
-			bodyName = pp.URI
+		default: // tools/call, prompts/get
+			bodyName = pp.Name
 		}
 		if decoded != bodyName {
 			if strings.HasPrefix(req.Method, "tasks/") {
@@ -670,7 +707,7 @@ func (t *HTTPTransport) handlePost(w http.ResponseWriter, r *http.Request) {
 	// session header must have it ignored, per the stateless binding; "initialize" is
 	// exempt because establishing a new session is exactly what it's for, and the client
 	// will still be holding the dead id when it retries.
-	if legacy && req.Method != "initialize" && sessionID != "" && !t.legacySessions.Known(sessionID) {
+	if legacy && req.Method != "initialize" && sessionID != "" && !t.legacyKnown(r.Context(), sessionID) {
 		writeHTTPError(w, http.StatusNotFound, req.ID, InvalidRequest, "Session not found")
 		return
 	}

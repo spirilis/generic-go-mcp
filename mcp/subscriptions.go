@@ -116,7 +116,8 @@ func withSubscriptionMeta(params map[string]interface{}, id json.RawMessage) map
 
 // handleSubscriptionsListen implements subscriptions/listen: it acknowledges the
 // subscription, then blocks relaying matching notifications until ctx is cancelled
-// (the client closed its stream on HTTP, or sent notifications/cancelled on stdio/UNIX).
+// (the client closed its stream on HTTP, or sent notifications/cancelled on stdio/UNIX)
+// or the stdio/UNIX input reaches EOF (transport.InputClosed).
 //
 // This is a long-lived request handled outside the uniform Result-returning dispatch in
 // HandleMessage, since it needs to write directly through the ResponseWriter rather than
@@ -143,6 +144,10 @@ func (s *Server) handleSubscriptionsListen(ctx context.Context, id json.RawMessa
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-transport.InputClosed(ctx):
+			// A stdio/UNIX client that closed its input cannot cancel this any more, and
+			// the transport waits for every request before it reports Done.
 			return
 		case n := <-sub.ch:
 			_ = w.WriteNotification(n.method, withSubscriptionMeta(n.params, id))

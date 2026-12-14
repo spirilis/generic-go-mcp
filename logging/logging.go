@@ -36,10 +36,10 @@ func Initialize(levelStr, formatStr string, out io.Writer) {
 	opts := &slog.HandlerOptions{
 		Level: level,
 		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
-			// Rename custom TRACE level
-			if a.Key == slog.LevelKey {
-				lvl := a.Value.Any().(slog.Level)
-				if lvl == LevelTrace {
+			// Rename custom TRACE level. A caller's own attribute named "level" arrives here
+			// too, with its own value, so check both the position and the type.
+			if len(groups) == 0 && a.Key == slog.LevelKey {
+				if lvl, ok := a.Value.Any().(slog.Level); ok && lvl == LevelTrace {
 					a.Value = slog.StringValue("TRACE")
 				}
 			}

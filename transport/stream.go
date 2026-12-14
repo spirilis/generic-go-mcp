@@ -62,6 +62,13 @@ func (s *streamTransport) serve(ctx context.Context, r io.Reader, w io.Writer) e
 	buf := make([]byte, 0, 64*1024)
 	scanner.Buffer(buf, 16*1024*1024)
 
+	// Closed when the read loop ends, so a long-lived request can tell its client is gone.
+	// Ordinary requests are not cancelled at EOF: `printf '{...}' | server` closes its
+	// input before the answer is written, and still wants the answer.
+	inputClosed := make(chan struct{})
+	ctx = context.WithValue(ctx, inputClosedKey{}, inputClosed)
+
+read:
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		if len(line) == 0 {
@@ -72,8 +79,7 @@ func (s *streamTransport) serve(ctx context.Context, r io.Reader, w io.Writer) e
 
 		select {
 		case <-ctx.Done():
-			s.wg.Wait()
-			return nil
+			break read
 		default:
 		}
 
@@ -122,6 +128,7 @@ func (s *streamTransport) serve(ctx context.Context, r io.Reader, w io.Writer) e
 	if err != nil {
 		logging.Debug("stream scanner error", "transport", s.name, "error", err)
 	}
+	close(inputClosed)
 	s.wg.Wait()
 
 	// A read that failed because we were being shut down is not a fault to report: on a
@@ -130,6 +137,24 @@ func (s *streamTransport) serve(ctx context.Context, r io.Reader, w io.Writer) e
 		return nil
 	}
 	return err
+}
+
+// inputClosedKey is the context key under which a stream binding stores its connection's
+// input-closed channel.
+type inputClosedKey struct{}
+
+// InputClosed returns a channel closed once the connection a request arrived on can send
+// no more input: on stdio or a UNIX socket, when the read loop reaches EOF or fails. A
+// request that waits on its client and nothing else, such as subscriptions/listen, should
+// return when it closes, since no cancellation can arrive any more. Other requests should
+// ignore it and finish: their answer is still delivered.
+//
+// It returns nil when the transport gives no such signal (Streamable HTTP, where the
+// request's context ends with the connection instead). Receiving from nil blocks for
+// ever, so it is safe to select on unconditionally.
+func InputClosed(ctx context.Context) <-chan struct{} {
+	ch, _ := ctx.Value(inputClosedKey{}).(chan struct{})
+	return ch
 }
 
 // handleCancelled cancels the in-flight request named by the notification's params.requestId.

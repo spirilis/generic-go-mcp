@@ -36,7 +36,7 @@ func (svc *AuthService) grantOrAskConsent(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	granted, err := svc.storage.HasConsent(r.Context(), user.ID, authReq.ClientID)
+	granted, err := svc.storage.HasConsent(r.Context(), consentSubject(user.ID, authReq.RedirectURI), authReq.ClientID)
 	if err != nil {
 		svc.authError(w, authReq.RedirectURI, "server_error", "Failed to read consent", authReq.State)
 		return
@@ -158,7 +158,7 @@ func (svc *AuthService) handleConsent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := svc.storage.StoreConsent(r.Context(), pc.UserID, authReq.ClientID); err != nil {
+	if err := svc.storage.StoreConsent(r.Context(), consentSubject(pc.UserID, authReq.RedirectURI), authReq.ClientID); err != nil {
 		svc.authError(w, authReq.RedirectURI, "server_error", "Failed to record consent", authReq.State)
 		return
 	}
@@ -216,6 +216,19 @@ func (svc *AuthService) consentCookie() (name string, secure bool) {
 	return "mcp_consent", false
 }
 
+// consentSubject is the user argument a remembered consent is stored under: the user and the
+// destination the screen showed them. A client may register several redirect URIs, and an
+// approval given while the screen named one host must not send codes to another.
+//
+// The destination goes into the user half, not the client half, so the store's own bookkeeping
+// keyed by client (the sweep keeps a client whose consent is remembered) needs no change, and
+// the Storage interface stays as it is. A consent stored before this rule keyed by the bare user
+// ID matches nothing now: the user is asked once more, which fails safe, also on a replica still
+// running the older code.
+func consentSubject(userID, redirectURI string) string {
+	return userID + "\x1f" + redirectDestination(redirectURI)
+}
+
 // redirectDestination is what the consent screen names as the code's destination: scheme and
 // host, which is what a user can actually judge. A path on a trusted host tells them nothing more,
 // and a long one would push the host out of view.
@@ -225,6 +238,13 @@ func redirectDestination(redirectURI string) string {
 		return redirectURI
 	}
 	if u.Host == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "http", "https":
+			// No host Go can see, yet a browser may find one in the path (https:///evil/cb):
+			// show all of it rather than a bare scheme. /register refuses these; this covers
+			// clients stored before it did.
+			return redirectURI
+		}
 		return u.Scheme + ":" // a native app's custom scheme, e.g. "myapp:"
 	}
 	return u.Scheme + "://" + u.Host

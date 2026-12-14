@@ -2,9 +2,12 @@ package auth
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/spirilis/generic-go-mcp/logging"
 )
 
 // RegisterAdminRoutes adds admin endpoints to the mux (protected by auth middleware). It adds
@@ -13,8 +16,11 @@ func (svc *AuthService) RegisterAdminRoutes(mux *http.ServeMux) {
 	if svc.adminRole == "" && !svc.adminForAll {
 		return
 	}
-	// Wrap admin endpoints with auth middleware
-	mux.Handle("/admin/clients", svc.Middleware(http.HandlerFunc(svc.handleAdminClients)))
+	// Wrap admin endpoints with auth middleware. The pattern with the trailing slash serves
+	// /admin/clients/{id}; the exact one alone would leave those routes answering 404.
+	h := svc.Middleware(http.HandlerFunc(svc.handleAdminClients))
+	mux.Handle("/admin/clients", h)
+	mux.Handle("/admin/clients/", h)
 }
 
 // handleAdminClients handles admin client management endpoints
@@ -33,8 +39,17 @@ func (svc *AuthService) handleAdminClients(w http.ResponseWriter, r *http.Reques
 		clientID = strings.TrimPrefix(path, "/admin/clients/")
 	}
 
+	if strings.Contains(clientID, "/") {
+		http.Error(w, "Not found", http.StatusNotFound)
+		return
+	}
+
 	switch r.Method {
 	case http.MethodPost:
+		if clientID != "" {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		svc.handleCreateStaticClient(w, r)
 	case http.MethodGet:
 		if clientID != "" {
@@ -72,13 +87,14 @@ type StaticClientResponse struct {
 
 // handleCreateStaticClient creates a new static client
 func (svc *AuthService) handleCreateStaticClient(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxOAuthBodyBytes)
 	var req CreateStaticClientRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "Invalid JSON", http.StatusBadRequest)
 		return
 	}
 
-	// Validate required fields
+	// Validate required fields, with the limits and redirect URI checks /register applies.
 	if req.ClientName == "" {
 		http.Error(w, "client_name is required", http.StatusBadRequest)
 		return
@@ -86,6 +102,18 @@ func (svc *AuthService) handleCreateStaticClient(w http.ResponseWriter, r *http.
 	if len(req.RedirectURIs) == 0 {
 		http.Error(w, "redirect_uris is required", http.StatusBadRequest)
 		return
+	}
+	if problem := registrationProblem(&ClientRegistrationRequest{
+		ClientName: req.ClientName, RedirectURIs: req.RedirectURIs, Scope: req.Scopes,
+	}); problem != "" {
+		http.Error(w, problem, http.StatusBadRequest)
+		return
+	}
+	for _, uri := range req.RedirectURIs {
+		if problem := svc.checkRegisteredRedirectURI(uri); problem != "" {
+			http.Error(w, problem, http.StatusBadRequest)
+			return
+		}
 	}
 
 	// Generate client credentials
@@ -102,6 +130,7 @@ func (svc *AuthService) handleCreateStaticClient(w http.ResponseWriter, r *http.
 		ResponseTypes:           []string{"code"},
 		TokenEndpointAuthMethod: "client_secret_post",
 		IsStatic:                true,
+		Source:                  ClientSourceAdmin,
 		CreatedAt:               time.Now(),
 	}
 
@@ -121,6 +150,7 @@ func (svc *AuthService) handleCreateStaticClient(w http.ResponseWriter, r *http.
 	}
 
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store") // the body carries the client secret
 	w.WriteHeader(http.StatusCreated)
 	json.NewEncoder(w).Encode(resp)
 }
@@ -133,8 +163,8 @@ func (svc *AuthService) handleListStaticClients(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	// Filter to only static clients and hide secrets
-	var staticClients []StaticClientResponse
+	// Filter to only static clients and hide secrets. An empty list is [], not null.
+	staticClients := []StaticClientResponse{}
 	for _, client := range clients {
 		if client.IsStatic {
 			staticClients = append(staticClients, StaticClientResponse{
@@ -153,9 +183,8 @@ func (svc *AuthService) handleListStaticClients(w http.ResponseWriter, r *http.R
 
 // handleGetStaticClient gets a specific static client
 func (svc *AuthService) handleGetStaticClient(w http.ResponseWriter, r *http.Request, clientID string) {
-	client, err := svc.storage.GetClient(r.Context(), clientID)
-	if err != nil {
-		http.Error(w, "Client not found", http.StatusNotFound)
+	client, ok := svc.adminGetClient(w, r, clientID)
+	if !ok {
 		return
 	}
 
@@ -178,9 +207,8 @@ func (svc *AuthService) handleGetStaticClient(w http.ResponseWriter, r *http.Req
 
 // handleDeleteStaticClient deletes a static client
 func (svc *AuthService) handleDeleteStaticClient(w http.ResponseWriter, r *http.Request, clientID string) {
-	client, err := svc.storage.GetClient(r.Context(), clientID)
-	if err != nil {
-		http.Error(w, "Client not found", http.StatusNotFound)
+	client, ok := svc.adminGetClient(w, r, clientID)
+	if !ok {
 		return
 	}
 
@@ -195,4 +223,20 @@ func (svc *AuthService) handleDeleteStaticClient(w http.ResponseWriter, r *http.
 	}
 
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// adminGetClient loads a client for the {id} routes. A missing client is 404; a store that
+// cannot answer is 503, so an outage is not mistaken for a client that does not exist.
+func (svc *AuthService) adminGetClient(w http.ResponseWriter, r *http.Request, clientID string) (*RegisteredClient, bool) {
+	client, err := svc.storage.GetClient(r.Context(), clientID)
+	switch {
+	case errors.Is(err, ErrClientNotFound) || (err == nil && client == nil):
+		http.Error(w, "Client not found", http.StatusNotFound)
+		return nil, false
+	case err != nil:
+		logging.Warn("admin: client store unavailable", "error", err)
+		http.Error(w, "Client store unavailable", http.StatusServiceUnavailable)
+		return nil, false
+	}
+	return client, true
 }

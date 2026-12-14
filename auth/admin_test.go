@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -112,5 +113,99 @@ func TestAdminRoleMustBeDeclared(t *testing.T) {
 		t.Fatal("NewAuthService accepted an undeclared admin role")
 	} else if !strings.Contains(err.Error(), "WithAdminRole") {
 		t.Errorf("error = %v, want it to name WithAdminRole", err)
+	}
+}
+
+// adminDo sends one admin request as u-admin through a mux holding the admin routes.
+func adminDo(t *testing.T, svc *AuthService, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	mux := http.NewServeMux()
+	svc.RegisterAdminRoutes(mux)
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+tokenFor(t, svc, "u-admin"))
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	return rec
+}
+
+// An operator must be able to inspect and revoke one client: the {id} routes used to be dead,
+// because only the exact path /admin/clients was registered.
+func TestAdminClientByIDRoutes(t *testing.T) {
+	svc := newAdminTestService(t, true)
+
+	if rec := adminDo(t, svc, http.MethodGet, "/admin/clients", ""); strings.TrimSpace(rec.Body.String()) != "[]" {
+		t.Errorf("empty list = %q, want []", rec.Body.String())
+	}
+	rec := adminDo(t, svc, http.MethodPost, "/admin/clients",
+		`{"client_name":"made by admin","redirect_uris":["https://admin.example/cb"]}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create: status %d %s", rec.Code, rec.Body)
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("create response Cache-Control = %q, want no-store: it carries the secret", cc)
+	}
+	var created StaticClientResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+
+	if rec := adminDo(t, svc, http.MethodGet, "/admin/clients/"+created.ClientID, ""); rec.Code != http.StatusOK {
+		t.Errorf("GET by id: status %d, want 200", rec.Code)
+	}
+	if rec := adminDo(t, svc, http.MethodDelete, "/admin/clients/"+created.ClientID, ""); rec.Code != http.StatusNoContent {
+		t.Errorf("DELETE by id: status %d, want 204", rec.Code)
+	}
+	if rec := adminDo(t, svc, http.MethodGet, "/admin/clients/"+created.ClientID, ""); rec.Code != http.StatusNotFound {
+		t.Errorf("GET after delete: status %d, want 404", rec.Code)
+	}
+}
+
+// Admin-created clients get the same redirect URI checks as self-registered ones.
+func TestAdminCreateChecksRedirectURIs(t *testing.T) {
+	svc := newAdminTestService(t, true)
+	for _, uri := range []string{"javascript:alert(1)", "https:///evil.example/cb", "/relative"} {
+		body := `{"client_name":"x","redirect_uris":["` + uri + `"]}`
+		if rec := adminDo(t, svc, http.MethodPost, "/admin/clients", body); rec.Code != http.StatusBadRequest {
+			t.Errorf("%q: status %d, want 400", uri, rec.Code)
+		}
+	}
+}
+
+// A client removed from auth.clients must stop working at the next start. It used to stay in the
+// store with a working secret, and nothing could delete it.
+func TestRemovedConfigClientIsDeletedAtStartup(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "auth.db")
+	start := func(clients ...config.StaticClient) *AuthService {
+		svc, err := NewAuthService(&config.AuthConfig{
+			Enabled: true, Issuer: testIssuer,
+			Storage: config.StorageConfig{DBPath: dbPath},
+			Clients: clients,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return svc
+	}
+	keep := config.StaticClient{ClientID: "keep", ClientSecret: "s1", Name: "Keep", RedirectURIs: []string{"https://keep.example/cb"}}
+	gone := config.StaticClient{ClientID: "gone", ClientSecret: "s2", Name: "Gone", RedirectURIs: []string{"https://gone.example/cb"}}
+
+	svc := start(keep, gone)
+	admin := &RegisteredClient{ClientID: "admin-made", ClientName: "Admin", RedirectURIs: []string{"https://a.example/cb"},
+		IsStatic: true, Source: ClientSourceAdmin, CreatedAt: time.Now()}
+	if err := svc.storage.StoreClient(context.Background(), admin); err != nil {
+		t.Fatal(err)
+	}
+	svc.Close()
+
+	svc = start(keep)
+	defer svc.Close()
+	ctx := context.Background()
+	if c, _ := svc.storage.GetClient(ctx, "gone"); c != nil {
+		t.Error("client removed from config is still stored")
+	}
+	for _, id := range []string{"keep", "admin-made"} {
+		if c, err := svc.storage.GetClient(ctx, id); c == nil {
+			t.Errorf("client %s was removed (%v)", id, err)
+		}
 	}
 }

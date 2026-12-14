@@ -102,8 +102,41 @@ func listenParams() json.RawMessage {
 // goroutine started after a successful handshake) is responsible for deriving ctx from
 // both the underlying connection and this session's own Done channel, so that either one
 // ending the stream is honored.
+//
+// It answers errSessionNotFound at once for an id naming no live session of the caller's.
+// A session has one stream at a time: a newer one ends the older (2025-11-25 lets a server
+// close a stream), so a client cannot hold the inner server's subscriptions open without
+// bound by opening GET after GET.
 func (s *sessionStore) StreamNotifications(ctx context.Context, id string, w transport.ResponseWriter) error {
-	s.touch(id)
+	sess, ok := s.get(ctx, id)
+	if !ok {
+		return errSessionNotFound
+	}
+	return s.streamSession(ctx, sess, w)
+}
+
+// streamSession is StreamNotifications for a session already in hand, without the
+// principal check: stdio's implicit listener runs on a context of its own, not the
+// request's, so it has no principal to present.
+func (s *sessionStore) streamSession(ctx context.Context, sess *legacySession, w transport.ResponseWriter) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	s.mu.Lock()
+	if sess.streamCancel != nil {
+		sess.streamCancel()
+	}
+	sess.streamGen++
+	gen := sess.streamGen
+	sess.streamCancel = cancel
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		if sess.streamGen == gen {
+			sess.streamCancel = nil
+		}
+		s.mu.Unlock()
+	}()
 
 	caps := &mcp.ClientCapabilities{}
 	body := buildModernRequest(syntheticRequestID, "subscriptions/listen", listenParams(), caps, nil)
@@ -111,4 +144,7 @@ func (s *sessionStore) StreamNotifications(ctx context.Context, id string, w tra
 	return nil
 }
 
-var _ transport.LegacySessions = (*sessionStore)(nil)
+var (
+	_ transport.LegacySessions          = (*sessionStore)(nil)
+	_ transport.LegacySessionsForCaller = (*sessionStore)(nil)
+)

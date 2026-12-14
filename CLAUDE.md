@@ -107,6 +107,11 @@ transport-agnostic startup code can wait on it with a type assertion (the same o
 pattern as `HeaderSetter`). `HTTPTransport` and `UnixTransport` deliberately do not: they end only
 when `Stop` is called.
 
+`transport.InputClosed(ctx)` returns a channel the stdio/UNIX binding closes when its connection's
+input ends (EOF or read error), and nil elsewhere (HTTP), so it is safe to select on. Only a request
+that waits on its client alone, like `subscriptions/listen`, returns on it; ordinary requests are
+not cancelled at EOF, so `printf '{...}' | server` still gets its answer.
+
 **Key Interfaces:**
 ```go
 type Transport interface {
@@ -153,7 +158,11 @@ everywhere else in this file. See [LEGACY-COMPAT.md](LEGACY-COMPAT.md).
 
 **Responsibilities:**
 - Per-request era detection (`compat.Claims` / `transport.DeclaresModernProtocol`)
-- Legacy session lifecycle (handshake, TTL, teardown) — the modern stack has none
+- Legacy session lifecycle (handshake, TTL, teardown) — the modern stack has none. Sessions are
+  bound to `Config.PrincipalFromContext`'s principal (another's id reads as unknown), capped at 256
+  and 16 per principal without ever evicting another principal's active session (one idle for
+  5 minutes may give way), hold at most 32 KiB of
+  `initialize` params, and have one GET stream each
 - Translating a legacy request into the modern wire shape and forwarding it to the inner handler
   unchanged, then downgrading the result back (stripping `resultType`/`ttlMs`/`cacheScope`/`_meta`).
   Resource templates, `completion/complete`, and the skills extension's three methods
@@ -175,7 +184,11 @@ Implements authentication and authorization for HTTP/SSE mode.
 - GitHub OAuth 2.0 Authorization Code flow
 - Per-client consent screen (`auth/consent.go`) before a client the operator did not list in
   `auth.clients` first receives a code. It closes the open-registration confused-deputy hole: see
-  the README's "The consent screen".
+  the README's "The consent screen". An approval is remembered per user, client and destination
+  (`consentSubject` folds the destination into the user argument, so `auth.Storage` and every
+  sweep stay unchanged): a client with several redirect hosts is asked about each (v0.14.1).
+- At the 2000-client cap `/register` sweeps registrations unused for 15 minutes before refusing
+  (`relieveClientPressure`); the `Sweeper` contract itself is unchanged (v0.14.1).
 - Token persistence (BoltDB by default; `auth.WithStorage` plugs in any `auth.Storage`, checked
   by the `auth/storagetest` conformance suite. Optional `Sweeper` / `UserIterator` interfaces.)
 - `auth.FileStorage` (`auth/filestorage.go`, `auth.storage.type: file` + `dir`): a directory of

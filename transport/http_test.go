@@ -468,3 +468,79 @@ func TestResponseRecorderUnwraps(t *testing.T) {
 		t.Fatalf("Unwrap() = %v, want the wrapped writer", got)
 	}
 }
+
+// TestResourcesReadMcpNameChecksURIOnly: resources/read is dispatched on params.uri, so
+// Mcp-Name must be checked against uri alone. A body that also carries a name matching the
+// header must not let a different uri through: an intermediary routing on Mcp-Name would
+// see "public" while the handler reads "secret://x".
+func TestResourcesReadMcpNameChecksURIOnly(t *testing.T) {
+	called := false
+	tr := newTestTransport(&fakeHandler{fn: func(ctx context.Context, data []byte, w ResponseWriter) {
+		called = true
+		w.WriteMessage(NewSuccessResponse(json.RawMessage(`1`), map[string]string{"ok": "true"}))
+	}})
+
+	body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"name":"public","uri":"secret://x",%s}}`, validMetaJSON)
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+	req.Header.Set(ProtocolVersionHeader, "2026-07-28")
+	req.Header.Set(MethodHeader, "resources/read")
+	req.Header.Set(NameHeader, "public")
+
+	resp := doRequest(tr, req)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
+	}
+	if rerr := decodeError(t, resp); rerr == nil || rerr.Code != HeaderMismatch {
+		t.Fatalf("error = %+v, want code %d", rerr, HeaderMismatch)
+	}
+	if called {
+		t.Error("handler must not be invoked when Mcp-Name does not match params.uri")
+	}
+}
+
+// TestToolsCallMcpNameIgnoresURI: the other direction. A tools/call is dispatched on
+// params.name, so a uri in the body matching the header proves nothing.
+func TestToolsCallMcpNameIgnoresURI(t *testing.T) {
+	tr := newTestTransport(&fakeHandler{fn: func(ctx context.Context, data []byte, w ResponseWriter) {
+		w.WriteMessage(NewSuccessResponse(json.RawMessage(`1`), map[string]string{"ok": "true"}))
+	}})
+
+	body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"uri":"t","arguments":{},%s}}`, validMetaJSON)
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+	req.Header.Set(ProtocolVersionHeader, "2026-07-28")
+	req.Header.Set(MethodHeader, "tools/call")
+	req.Header.Set(NameHeader, "t")
+
+	resp := doRequest(tr, req)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
+	}
+}
+
+// TestParamHeaderLookupIsCaseInsensitive: net/http stores header names in canonical form
+// ("Mcp-Param-Tenantid"), while a tool declares x-mcp-header "TenantID". The lookup the mcp
+// package makes must find the header anyway.
+func TestParamHeaderLookupIsCaseInsensitive(t *testing.T) {
+	var got string
+	var found bool
+	tr := newTestTransport(&fakeHandler{fn: func(ctx context.Context, data []byte, w ResponseWriter) {
+		h, _ := HeadersFromContext(ctx)
+		got, found = h.Get(ParamHeaderPrefix + "TenantID")
+		w.WriteMessage(NewSuccessResponse(json.RawMessage(`1`), map[string]string{"ok": "true"}))
+	}})
+
+	body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"t","arguments":{"tenant":"acme"},%s}}`, validMetaJSON)
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+	req.Header.Set(ProtocolVersionHeader, "2026-07-28")
+	req.Header.Set(MethodHeader, "tools/call")
+	req.Header.Set(NameHeader, "t")
+	req.Header.Set("Mcp-Param-TenantID", "acme")
+
+	resp := doRequest(tr, req)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	if !found || got != "acme" {
+		t.Fatalf("Get(%q) = %q, %v; want \"acme\", true", ParamHeaderPrefix+"TenantID", got, found)
+	}
+}

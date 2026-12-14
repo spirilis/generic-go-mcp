@@ -2,6 +2,8 @@ package transport
 
 import (
 	"bufio"
+	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"strings"
@@ -200,4 +202,94 @@ func TestStdioTransportDefaultsToProcessStreams(t *testing.T) {
 	if trans.in == nil || trans.out == nil {
 		t.Fatal("nil streams must fall back to the process defaults, not stay nil")
 	}
+}
+
+// slowHandler answers every request after a delay, long enough for the input to close
+// first.
+type slowHandler struct{ delay time.Duration }
+
+func (h slowHandler) HandleMessage(ctx context.Context, data []byte, w ResponseWriter) {
+	var req JSONRPCRequest
+	if err := json.Unmarshal(data, &req); err != nil {
+		return
+	}
+	select {
+	case <-time.After(h.delay):
+	case <-ctx.Done():
+		return
+	}
+	w.WriteMessage(NewSuccessResponse(req.ID, map[string]string{"echo": req.Method}))
+}
+
+// TestStdioTransportAnswersAfterInputEOF: `printf '{...}' | server` closes the input
+// before the answer is ready. EOF must not cancel the request: it is drained and answered.
+func TestStdioTransportAnswersAfterInputEOF(t *testing.T) {
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	trans := NewStdioTransportWithStreams(inR, outW)
+	if err := trans.Start(slowHandler{delay: 100 * time.Millisecond}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() {
+		trans.Stop()
+		outW.Close()
+	})
+	lines := make(chan string, 4)
+	go func() {
+		scanner := bufio.NewScanner(outR)
+		for scanner.Scan() {
+			lines <- scanner.Text()
+		}
+		close(lines)
+	}()
+
+	inW.Write([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}` + "\n"))
+	inW.Close()
+
+	line := readLineWithTimeout(t, lines, 2*time.Second)
+	if !strings.Contains(line, `"echo":"tools/call"`) {
+		t.Fatalf("response = %s, want the tools/call answer", line)
+	}
+	expectDoneWithin(t, trans, 2*time.Second)
+}
+
+// inputClosedHandler reports, per request, the InputClosed channel it was handed.
+type inputClosedHandler struct{ got chan (<-chan struct{}) }
+
+func (h inputClosedHandler) HandleMessage(ctx context.Context, data []byte, w ResponseWriter) {
+	h.got <- InputClosed(ctx)
+}
+
+// TestInputClosedSignalsEOF: a stream binding hands each request a channel that closes at
+// input EOF, and a context from anywhere else has none.
+func TestInputClosedSignalsEOF(t *testing.T) {
+	if ch := InputClosed(context.Background()); ch != nil {
+		t.Fatal("InputClosed of a plain context must be nil")
+	}
+
+	inR, inW := io.Pipe()
+	h := inputClosedHandler{got: make(chan (<-chan struct{}), 1)}
+	trans := NewStdioTransportWithStreams(inR, io.Discard)
+	if err := trans.Start(h); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { trans.Stop() })
+
+	inW.Write([]byte(`{"jsonrpc":"2.0","id":1,"method":"x","params":{}}` + "\n"))
+	ch := <-h.got
+	if ch == nil {
+		t.Fatal("a stdio request got no InputClosed channel")
+	}
+	select {
+	case <-ch:
+		t.Fatal("InputClosed closed while the input is still open")
+	default:
+	}
+	inW.Close()
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatal("InputClosed did not close at input EOF")
+	}
+	expectDoneWithin(t, trans, 2*time.Second)
 }

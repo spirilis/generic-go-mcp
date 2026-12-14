@@ -216,7 +216,7 @@ func TestStdioImplicitSession(t *testing.T) {
 
 	decodeResult(t, w.inner.Message(), nil)
 
-	if !o.sessions.Known(stdioSessionKey) {
+	if !o.sessions.KnownForCaller(context.Background(), stdioSessionKey) {
 		t.Fatal("expected the implicit stdio session to be known under the reserved key")
 	}
 }

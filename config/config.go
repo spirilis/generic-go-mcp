@@ -81,6 +81,10 @@ type AuthConfig struct {
 
 	// Registration constrains RFC 7591 dynamic client registration at /register.
 	Registration RegistrationConfig `yaml:"registration,omitempty"`
+
+	// unknownKeys are the keys under auth: that Load found but no field reads (see
+	// UnknownKeys). Unexported, so YAML never sets it.
+	unknownKeys []string
 }
 
 // RegistrationConfig constrains which clients may register themselves at /register.
@@ -158,6 +162,7 @@ func LoadFromBytes(data []byte) (*Config, error) {
 			return nil, fmt.Errorf("failed to parse config: %w", err)
 		}
 		markEmptyAccess(&doc, &cfg)
+		recordUnknownAuthKeys(&doc, &cfg)
 	}
 
 	// Apply defaults

@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"encoding/base64"
+	"net/textproto"
 	"strings"
 )
 
@@ -81,21 +82,34 @@ type requestHeadersKey struct{}
 // RequestHeaders carries the subset of a Streamable HTTP request's headers relevant to
 // MCP-level validation (e.g. x-mcp-header parameter mirroring), so that the mcp package
 // can validate Mcp-Param-* headers against a tool's inputSchema without the transport
-// layer needing to know anything about tool schemas. Header names are stored
-// case-normalized (canonical MIME header form); values are the raw (possibly
-// base64-sentinel-encoded) header value.
+// layer needing to know anything about tool schemas. The HTTP transport stores header
+// names in canonical MIME header form ("Mcp-Param-Tenantid"); values are the raw (possibly
+// base64-sentinel-encoded) header value. Read them with Get, which ignores case: a direct
+// index into Values with a name spelled as declared ("Mcp-Param-TenantID") misses.
 type RequestHeaders struct {
 	Values map[string]string
 }
 
-// Get returns the raw (possibly encoded) value for a header name, decoding it via
-// DecodeHeaderValue is the caller's responsibility.
+// Get returns the raw (possibly encoded) value for a header name, matched without regard
+// to case, as HTTP header names are. Decoding it via DecodeHeaderValue is the caller's
+// responsibility.
 func (h RequestHeaders) Get(name string) (string, bool) {
 	if h.Values == nil {
 		return "", false
 	}
-	v, ok := h.Values[name]
-	return v, ok
+	if v, ok := h.Values[name]; ok {
+		return v, true
+	}
+	if v, ok := h.Values[textproto.CanonicalMIMEHeaderKey(name)]; ok {
+		return v, true
+	}
+	// Values may have been built by hand, in any case.
+	for k, v := range h.Values {
+		if strings.EqualFold(k, name) {
+			return v, true
+		}
+	}
+	return "", false
 }
 
 // WithRequestHeaders attaches h to ctx.

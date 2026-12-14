@@ -155,7 +155,27 @@ the overlay keeps an in-memory, per-process session store:
   you should run a single replica unless you externalize the store.
 - **No janitor goroutine.** Expired sessions are swept opportunistically on create, not by a
   background ticker — nothing leaks in a process that enables compat but never sees a legacy client.
-- **Capped** at 256 sessions, evicting least-recently-used past that.
+- **Bound to a principal.** Set `compat.Config.PrincipalFromContext` (the same function as
+  `mcp.ServerConfig.PrincipalFromContext`; `examples/go-mcp` does) and a session belongs to whoever
+  ran its `initialize`. Anyone else naming its id gets exactly what an unknown id gets: `404` on
+  `POST`, `GET` and `DELETE`, and no capabilities if a request reaches the overlay. Identity still
+  comes from the bearer token on every request; the binding stops one user from tearing down,
+  streaming on, or keeping alive another's session. Nil means one anonymous principal (stdio/UNIX,
+  HTTP without auth).
+- **Capped** at 256 sessions, and at 16 per principal when sessions are bound
+  (`Config.MaxSessionsPerPrincipal`; raise it when many legacy clients share one identity). Making room never
+  evicts another principal's *active* session: at its share a principal gives up its own
+  least-recently-used session, and a full store does the same. When the caller has none, a full
+  store evicts the least-recently-used session of anyone if it has been unused for five minutes
+  (its client gets a `404` and handshakes again), and otherwise answers `initialize` with `-32603`
+  "Too many legacy sessions; try again later". Expired sessions are swept first. Without
+  `PrincipalFromContext` there is one principal, so this is plain LRU eviction at 256.
+- **`initialize` params are capped at 32 KiB** (`-32602` beyond that), and a session keeps only
+  what the overlay reads later: the declared `extensions`, the negotiated version, and `clientInfo`
+  name and version cut to 256 bytes each. `roots`, `sampling` and `elicitation` are not kept, since
+  they are never forwarded (see above).
+- **One `GET` stream per session.** A newer `GET` ends the older stream, which
+  2025-11-25 allows a server to do.
 - **stdio/UNIX gets one implicit session**, under a reserved key, since the connection *is* the
   process there — no header layer to carry an id. Re-handshaking on either transport is a legitimate
   reset: the old session is terminated and replaced, not treated as an error.
@@ -239,6 +259,8 @@ in already proves for every pre-existing test in this repository.
   (`skills/list`/`skills/get`/`resources/directory/read` forwarded and downgraded with frontmatter
   and digests intact, `capabilities.extensions` surviving the handshake, and all three answering
   `-32601` when the inner server has no skill registry).
+- `compat/limits_test.go` — the `initialize` size cap and what a session keeps, principal binding,
+  per-principal and full-store eviction, and one stream per session.
 - `transport/http_compat_test.go` — the HTTP binding: header-validation exemptions, unknown-session
   handling, the standalone GET stream's two exit conditions, DELETE teardown, and CORS.
 - `mcp/conformance_test.go` and the pre-existing `transport/http_test.go` passing **unchanged** is

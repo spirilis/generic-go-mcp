@@ -163,7 +163,7 @@ rationale, the hard-cutover decisions, and a worked wire-to-Go-types example.
 ## Using this library from another project
 
 ```bash
-go get github.com/spirilis/generic-go-mcp@v0.14.0
+go get github.com/spirilis/generic-go-mcp@v0.14.1
 ```
 
 ## Quick Start
@@ -526,7 +526,8 @@ legacy clients through the `compat` overlay. While any tool is gated, `tools/lis
 caller-independent: `server/discover` declares the tools capability whenever any tool is registered,
 and `notifications/tools/list_changed` goes to every listener (it names no tool).
 
-The admin API (`POST`/`GET /admin/clients`, which mints and lists static clients) is served only to
+The admin API (`POST`/`GET /admin/clients`, which mints and lists static clients, and
+`GET`/`DELETE /admin/clients/{id}`, which shows or revokes one) is served only to
 holders of the role you name with `auth.WithAdminRole("admin")` (it must be a declared role); others
 get 403. Without `WithAdminRole`, a config in the new form (`auth.providers` or `auth.access`) does
 not serve it at all, and only the pure legacy form keeps the v0.11 behaviour of serving it to every
@@ -616,8 +617,11 @@ authorization code from an admitted user who merely follows a link — the confu
 MCP security guidance describes. So after sign-in and the access rules, the first time a user
 authorizes a client the operator did not list under `auth.clients`, the server shows a consent screen
 on the issuer's own origin. It names the client, the provider and the signed-in user, and the host
-the browser will be sent to. The approval is remembered per user and client, so it costs one click per
-new client, not one per sign-in.
+the browser will be sent to. The approval is remembered per user, client and destination (the scheme
+and host the screen showed), so it costs one click per new client, not one per sign-in. A client
+that registered several redirect URIs is asked about again for each other destination: an approval
+given while the screen named `localhost` does not send codes to another host on the same client.
+Approvals remembered before v0.14.1 were per user and client only, and are asked for once more.
 
 The screen cannot be framed, and it is bound to the browser that started the sign-in by a one-shot
 `SameSite=Strict` cookie (`__Host-mcp_consent` on an https issuer). Clients listed in `auth.clients`
@@ -628,8 +632,22 @@ For a deployment whose clients are known in advance, `auth.registration.allowedR
 additionally limits the hosts a self-registered client may name. Entries are bare hostnames,
 compared case-insensitively with any port and path accepted, and a malformed entry fails startup.
 Regardless of that setting, `/register` always rejects non-absolute URIs, fragments, and the
-`javascript:`, `data:`, `vbscript:`, `file:`, `blob:` and `about:` schemes. Native-app custom schemes
-are allowed (RFC 8252).
+`javascript:`, `data:`, `vbscript:`, `file:`, `blob:` and `about:` schemes, and `http`/`https` URIs
+with no host (`https:///evil.example/cb`, which a browser follows to `evil.example` while the screen
+could name no host). Native-app custom schemes are allowed (RFC 8252). `POST /admin/clients` applies
+the same checks.
+
+Self-registered clients nobody ever used are removed after a day. Once 2000 have piled up,
+`/register` first removes those unused for a quarter hour (at most once a minute) and only refuses
+if that frees nothing, so a trickle of anonymous registrations can no longer lock new clients out.
+
+A client removed from `auth.clients` is deleted from the store at the next start, so its secret stops
+working. Static clients stored before v0.14.1 do not record whether config or `/admin/clients` made
+them; one that is not in `auth.clients` is kept and named in a startup warning, and can be removed
+with `DELETE /admin/clients/{id}`.
+
+A key under `auth:` that no setting reads (a misspelling such as `allowList`) is logged at startup.
+In the legacy form, where losing the allowlist would admit every GitHub account, it stops startup.
 
 `/register` reads RFC 7591 metadata as clients send it: `scope` is one space-separated string (an array
 is accepted too). A client asking for `token_endpoint_auth_method: "none"` is registered as a public
@@ -753,7 +771,8 @@ Two optional interfaces matter:
   start, every ten minutes and before `CompactStore`. It deletes expired auth requests, pending
   consents, codes, and access and refresh tokens (a zero `ExpiresAt` never expires), then the
   non-static clients created more than `unusedClientAge` ago that no surviving record or consent
-  names. **Without it nothing is ever removed, and `/register` refuses new clients once 2000
+  names. At the 2000-client cap `/register` also calls it with an `unusedClientAge` of a quarter
+  hour. **Without it nothing is ever removed, and `/register` refuses new clients once 2000
   self-registered ones have piled up.** With several replicas each one sweeps, so make it safe to
   run concurrently (one transaction, or idempotent deletes).
 - **`auth.UserIterator`** (`ForEachUser(ctx, fn)`). It lets startup refuse a provider whose
@@ -772,6 +791,36 @@ func TestConformance(t *testing.T) {
 
 It needs times kept to the microsecond, accepts times returned in another location, and treats a
 nil slice and an empty one alike. Run it with `-race` too: one subtest overlaps writes and reads.
+
+#### Upgrading to v0.14.1
+
+Security fixes. No Go API was removed and `auth.Storage` is
+unchanged. What a running deployment notices:
+
+- Each user sees the consent screen once more per self-registered client, because approvals are now
+  remembered per destination. Replicas on v0.14.0 and v0.14.1 sharing one store each just ask again.
+- `/register` and `POST /admin/clients` refuse `http`/`https` redirect URIs with no host.
+- `GET`/`DELETE /admin/clients/{id}` now work (they answered 404); `GET /admin/clients` with no
+  static clients answers `[]` instead of `null`; a create response carries `Cache-Control: no-store`.
+- A client removed from `auth.clients` is deleted at the next start (see "The consent screen").
+  Replicas sharing a store must therefore share one `auth.clients`: during a rollout that adds a
+  client, a replica starting with the old list deletes it, and it comes back when a replica with
+  the new list starts.
+- A misspelt key under `auth:` is logged at startup; in the legacy form with an empty allowlist it
+  stops startup instead of admitting every GitHub account.
+- Streamable HTTP: `Mcp-Name` on `resources/read` is checked against `params.uri` only, and
+  `x-mcp-header` names are matched case-insensitively, so a tool whose header name is not in
+  canonical form (`TenantID`) stops refusing correct calls. A `type` given as an array no longer
+  switches its header check off, and a schema the check cannot read now fails closed.
+- stdio and UNIX: a server whose client closes its input while a `subscriptions/listen` is open now
+  ends (`transport.InputClosed`); it used to wait for ever.
+- `logging`: an attribute named `level` no longer panics.
+- `compat` (opt-in): set `compat.Config.PrincipalFromContext` (the same function as
+  `mcp.ServerConfig`'s) to bind legacy sessions to their user and cap each user at 16; one user can
+  no longer evict everyone else's sessions. `initialize` params over 32 KiB are refused, a session
+  keeps only what the overlay uses, a newer `GET` stream ends the older one, and debug logs show
+  only a session id's prefix. `transport.LegacySessions` is unchanged; the new, optional
+  `transport.LegacySessionsForCaller` carries the request's context.
 
 #### Upgrading to v0.14.0
 

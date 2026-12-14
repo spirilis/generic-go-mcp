@@ -264,11 +264,16 @@ package restores a legacy-compatible surface on this same `/mcp` endpoint when w
 | | compat off (default) | compat on |
 | --- | --- | --- |
 | `POST /mcp` | 2026-07-28 only | both eras, selected per request |
-| `GET /mcp` | `405` | standalone SSE stream, scoped to a live session |
+| `GET /mcp` | `405` | standalone SSE stream, scoped to a live session; one per session, a newer GET ends the older |
 | `DELETE /mcp` | `405` | session teardown → `204` |
 | `Mcp-Session-Id` | ignored, never echoed | validated on legacy requests; minted at a legacy handshake |
 | Header validation (`MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`) | every non-`initialize` request | modern requests only |
 | CORS | `Access-Control-Allow-Methods: POST, OPTIONS` | adds `GET, DELETE`, and exposes `Mcp-Session-Id` |
+
+A `LegacySessions` that also implements `LegacySessionsForCaller` is asked with the request's
+context, so a session can be bound to the principal that created it
+(`compat.Config.PrincipalFromContext`): to anyone else its id answers `404` exactly as an unknown one
+does. compat's store implements it; `LegacySessions` itself is unchanged.
 
 With compat off, this binding is byte-for-byte what the rest of this document describes — that's a
 deliberate, tested property, not an incidental one.

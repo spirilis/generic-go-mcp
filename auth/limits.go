@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -25,6 +26,14 @@ const (
 	unusedClientMaxAge   = 24 * time.Hour
 	sweepInterval        = 10 * time.Minute
 	registrationScopeMax = 64
+
+	// At the client cap, registrations never used for pressureClientAge make room: long enough
+	// for a client to send its user through sign-in, short enough that filling the cap takes
+	// thousands of registrations every quarter hour rather than a trickle over a day.
+	pressureClientAge = 15 * time.Minute
+	// pressureSweepEvery bounds how often /register at the cap may run that sweep, which reads
+	// the whole store.
+	pressureSweepEvery = time.Minute
 )
 
 // registrationProblem returns why a registration request is too large, or "".
@@ -75,6 +84,37 @@ func (svc *AuthService) dynamicClientCount(ctx context.Context) (int, error) {
 		}
 	}
 	return n, nil
+}
+
+// pressureSweep is the state of the sweep /register runs at the client cap.
+type pressureSweep struct {
+	mu   sync.Mutex
+	last time.Time
+}
+
+// relieveClientPressure runs, at most once every pressureSweepEvery, a sweep that drops
+// self-registered clients unused for pressureClientAge instead of unusedClientMaxAge. It reports
+// whether it ran. A store without Sweeper cannot make room.
+func (svc *AuthService) relieveClientPressure(ctx context.Context) bool {
+	sw, ok := svc.storage.(Sweeper)
+	if !ok {
+		return false
+	}
+	svc.pressure.mu.Lock()
+	defer svc.pressure.mu.Unlock()
+	now := time.Now()
+	if now.Sub(svc.pressure.last) < pressureSweepEvery {
+		return false
+	}
+	svc.pressure.last = now
+	n, err := sw.Sweep(ctx, now, pressureClientAge)
+	if err != nil {
+		logging.Warn("sweep at the client registration cap failed", "error", err)
+		return false
+	}
+	logging.Warn("client registration cap reached: removed registrations unused for a quarter hour",
+		"removed", n, "cap", maxDynamicClients)
+	return true
 }
 
 // startSweeper removes expired records now and then every sweepInterval, until stop is closed.

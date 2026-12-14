@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"reflect"
 	"regexp"
 	"strings"
 	"time"
@@ -136,6 +137,10 @@ type ResolvedAuth struct {
 	// providers and no access block). Behaviour that v0.11 tied to "admitted at all", such as
 	// the admin API, stays that way only for it: the new form has roles to separate the two.
 	LegacyForm bool
+
+	// UnknownKeys are the keys under auth: that the configuration file holds but no field
+	// reads, most likely misspellings (AuthConfig.UnknownKeys). The service logs them.
+	UnknownKeys []string
 }
 
 // ResolvedRule is an AccessRule with where it came from, for error and warning messages.
@@ -174,6 +179,74 @@ func markEmptyAccess(doc *yaml.Node, cfg *Config) {
 }
 
 // mappingValue returns the value of key in a mapping node (or a document holding one).
+// UnknownKeys returns the keys under auth: that Load found in the file but no field reads, as
+// dotted paths ("auth.allowList"). The decoder drops such keys silently, and a misspelt
+// allowlist dropped that way leaves the legacy form admitting every GitHub account; Resolve
+// refuses that case. Empty for a configuration built in code or decoded by the caller.
+func (a *AuthConfig) UnknownKeys() []string {
+	return append([]string(nil), a.unknownKeys...)
+}
+
+// recordUnknownAuthKeys stores in cfg.Auth the keys under auth: that no field of AuthConfig
+// reads. It is not KnownFields(true) on the whole file: applications keep keys of their own in
+// the same file, outside auth:, and the decoder's strict mode would refuse them.
+func recordUnknownAuthKeys(doc *yaml.Node, cfg *Config) {
+	if cfg.Auth == nil {
+		return
+	}
+	if auth := mappingValue(doc, "auth"); auth != nil {
+		cfg.Auth.unknownKeys = unknownYAMLKeys(auth, reflect.TypeOf(AuthConfig{}), "auth", nil)
+	}
+}
+
+// unknownYAMLKeys appends to out the keys of mapping n that no yaml-tagged field of struct
+// type t reads, descending into nested structs, pointers to them and slices of them.
+func unknownYAMLKeys(n *yaml.Node, t reflect.Type, path string, out []string) []string {
+	for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.Struct || reflect.PointerTo(t).Implements(reflect.TypeOf((*yaml.Unmarshaler)(nil)).Elem()) {
+		return out
+	}
+	switch n.Kind {
+	case yaml.SequenceNode:
+		for i, item := range n.Content {
+			out = unknownYAMLKeys(item, t, fmt.Sprintf("%s[%d]", path, i), out)
+		}
+		return out
+	case yaml.MappingNode:
+	default:
+		return out
+	}
+	fields := map[string]reflect.Type{}
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		name, _, _ := strings.Cut(f.Tag.Get("yaml"), ",")
+		switch name {
+		case "-":
+			continue
+		case "":
+			name = strings.ToLower(f.Name) // yaml.v3's default
+		}
+		fields[name] = f.Type
+	}
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		key := n.Content[i].Value
+		ft, ok := fields[key]
+		if !ok {
+			if key != "<<" { // a merge key is read by the decoder itself
+				out = append(out, path+"."+key)
+			}
+			continue
+		}
+		out = unknownYAMLKeys(n.Content[i+1], ft, path+"."+key, out)
+	}
+	return out
+}
+
 func mappingValue(n *yaml.Node, key string) *yaml.Node {
 	if n.Kind == yaml.DocumentNode && len(n.Content) == 1 {
 		n = n.Content[0]
@@ -295,6 +368,12 @@ func (a *AuthConfig) Resolve() (*ResolvedAuth, error) {
 		if err := res.validateRule(r); err != nil {
 			return nil, err
 		}
+	}
+	res.UnknownKeys = a.UnknownKeys()
+	if res.LegacyOpen && len(res.UnknownKeys) > 0 {
+		return nil, fmt.Errorf("auth: unknown keys %s; with them ignored, the allowlist is empty and every "+
+			"GitHub account would be admitted. Fix the spelling (auth.allowlist, auth.access), or remove them",
+			strings.Join(res.UnknownKeys, ", "))
 	}
 	return res, nil
 }

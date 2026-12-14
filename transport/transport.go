@@ -133,8 +133,20 @@ type LegacySessions interface {
 	Done(id string) (<-chan struct{}, bool)
 	// StreamNotifications relays change notifications for the session named id to w, in
 	// the legacy notification shape, until ctx is done or the session ends. Used to drive
-	// the standalone GET /mcp SSE stream.
+	// the standalone GET /mcp SSE stream. An implementation may end an older stream for the
+	// same session when a newer one starts.
 	StreamNotifications(ctx context.Context, id string, w ResponseWriter) error
+}
+
+// LegacySessionsForCaller is optionally implemented by a LegacySessions that binds each
+// session to the caller that created it (the authenticated principal the auth middleware put
+// in the request's context). The HTTP transport uses these methods when they exist, passing
+// the request's context; a session belonging to someone else must then read exactly like one
+// that does not exist. compat's store implements it.
+type LegacySessionsForCaller interface {
+	KnownForCaller(ctx context.Context, id string) bool
+	TerminateForCaller(ctx context.Context, id string) bool
+	DoneForCaller(ctx context.Context, id string) (<-chan struct{}, bool)
 }
 
 // JSONRPCRequest represents a JSON-RPC 2.0 request or notification.

@@ -305,15 +305,18 @@ func main() {
 	// Only HTTP runs the auth middleware, so only there does a request carry a principal.
 	// Setting RolesFromContext anywhere else would hide the gated tool from everyone; leaving
 	// it nil serves every tool, which is right for a local stdio or UNIX socket server.
+	var principalFromContext func(context.Context) string
 	if authService != nil && cfg.Server.Mode == "http" {
 		serverCfg.RolesFromContext = authService.RolesFromContext
-		// Bound into signed MRTR requestState, so a retry cannot be replayed by another user.
-		serverCfg.PrincipalFromContext = func(ctx context.Context) string {
+		// Bound into signed MRTR requestState, so a retry cannot be replayed by another user,
+		// and into legacy sessions below, so one user cannot use or evict another's.
+		principalFromContext = func(ctx context.Context) string {
 			if p, ok := auth.PrincipalFromContext(ctx); ok {
 				return p.ID
 			}
 			return ""
 		}
+		serverCfg.PrincipalFromContext = principalFromContext
 	}
 	server := mcp.NewServer(registry, resourceRegistry, serverCfg)
 	// A task store that cannot be opened turns Tasks off (tools then run blocking), and only
@@ -339,8 +342,9 @@ func main() {
 			}
 		}
 		overlay := compat.New(server, compat.Config{
-			SessionTTL: sessionTTL,
-			ServerInfo: mcp.Implementation{Name: serverName, Version: serverVersion},
+			SessionTTL:           sessionTTL,
+			ServerInfo:           mcp.Implementation{Name: serverName, Version: serverVersion},
+			PrincipalFromContext: principalFromContext,
 		})
 		handler = overlay
 		legacySessions = overlay.LegacySessions()

@@ -1,3 +1,47 @@
+# v0.14.1: fixes from the verified Gemini audit (2026-12-13) — DONE, v0.14.1
+
+Ask (user): confirm GEMINI-NEON-ANALYSIS.md, offer fixes, analyse breaking changes, rank urgency.
+Verdicts: SECURITY-AUDIT-VERIFICATION.md. Approved scope: v0.14.1 items 1-9 only; v0.15.0 is re-planned.
+Each item: failing test first (strike the finding if it passes), then fix, then `go test -race ./...`.
+
+- [x] 1 NEW-1: refuse http(s) redirect URIs with an empty host or opaque part; screen shows full URI
+- [x] 2 H-01: remember consent per (user, destination, client), destination folded into the user half
+- [x] 3 H-02: at the cap, a throttled sweep drops registrations unused for 15 min (both stores tested).
+      Changed from the plan: the Sweeper contract (a live auth request keeps its client) is left alone,
+      because storagetest asserts it and custom stores follow it; the per-client pending cap is dropped,
+      since it bounds nothing against many clients. Remaining exposure needs ~2-3 req/s sustained (a rate limiter, v0.15)
+- [x] 4 H-04 + M-04b: /admin/clients/{id} routes, body cap, URI checks, no-store, []; Source field, reconcile config clients
+- [x] 5 H-06: resources/read compares uri; canonical Mcp-Param lookups; array `type`; xmcpheader tests
+- [x] 6 H-14(3): input-closed signal on stream EOF; subscriptions/listen ends on it
+- [x] 7 H-11: compat keeps only used capabilities, 32 KiB initialize cap, per-principal sessions, one GET per session, redacted id
+- [x] 8 H-12: unknown auth: keys + LegacyOpen fail startup; otherwise warn
+- [x] 9 H-13a: logging ReplaceAttr guard
+- [x] Conformance runs unchanged; docs (README, CLAUDE.md, LEGACY-COMPAT.md, HTTP-TRANSPORT.md)
+
+## Review
+
+- Each item's test failed before its fix; nothing was struck.
+- `go test -race -count=1 ./...` and `go vet ./...` pass.
+- Conformance:
+  - tasks, MRTR and `server-stateless` against `examples/conformance`;
+  - skills against `examples/go-mcp` with `-legacy-compat`, as 2026-07-28 and as 2025-11-25.
+  - Pass/fail counts are identical to a HEAD build, apart from the known exceptions.
+- Items 5–7 were done by two agents in worktrees and merged here. I changed two of their choices:
+  - the `LegacySessions` signature change became the optional `LegacySessionsForCaller`, keeping
+    the patch release non-breaking;
+  - refusing at the compat cap became evicting an idle session first, per lessons.md.
+- The first skills conformance run for the new build hit a leftover base binary on the same port.
+  I reran it against the new binary (confirmed with `ss`): 32/6/7 as 2026-07-28 and 30/6/7 as
+  2025-11-25, the same as before.
+- Added after review:
+  - an end-to-end compat principal test through the HTTP transport and an auth middleware, which
+    fails with binding off;
+  - `compat.Config.MaxSessionsPerPrincipal`.
+- H-02 is reduced, not closed (see SECURITY-AUDIT-VERIFICATION.md).
+- Not done: a manual browser run of the OAuth flow, which needs a real GitHub app. The flows are
+  covered through httptest.
+- Next: v0.15.0, items 10–20 of SECURITY-AUDIT-VERIFICATION.md. Re-plan before starting.
+
 # A file-based auth store for several replicas (2026-12-04) — DONE, v0.14.0
 
 Ask (user): keep the pluggable `auth.Storage` driver, but add a filesystem store usable on a
