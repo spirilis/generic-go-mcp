@@ -150,8 +150,10 @@ Handles JSON-RPC 2.0 message parsing, validation, and routing. Manages tool defi
 - `subscriptions/listen` caps (256 URIs, 16 per principal (`MaxListensPerPrincipal`), 1024 total; the oldest listen is closed,
   never a refusal), a per-URI index for `resources/updated`, and the optional
   `ServerConfig.CanSubscribe`
-- `x-mcp-header` checks refuse case-variant argument keys on a bound path and compare integers
-  exactly within ±(2^53−1); duplicated mirrored headers are a 400 (`transport/http.go`)
+- `x-mcp-header` checks walk the raw arguments (`resolveBoundPath`), refusing a case-variant or
+  repeated key on a bound path, never match a JSON `null`, and compare integers exactly within
+  ±(2^53−1); duplicated mirrored headers are a 400, `Mcp-Param-*` on legacy requests too
+  (`transport/http.go`) (v0.15.1)
 - Continuation hooks over MRTR (`mcp/continuation.go`) and the opt-in MCP Tasks extension
   (`mcp/tasks.go`, `mcp/taskstore.go`, `mcp/taskstore_bolt.go`). The bbolt task store is why `mcp`
   imports `go.etcd.io/bbolt`
@@ -577,7 +579,8 @@ There is no `task` request param, no per-tool declaration on the wire, and no `t
     most 16 keys in all: Claude Code ignores keys beyond 16, so a 17th fails the task at once
     rather than waiting.
   - `MaxFinishedBytes` (64 MiB) bounds finished tasks, oldest dropped first; the caps bound only
-    unfinished ones.
+    unfinished ones. Trimming and the sweep release memory even when the store's delete fails:
+    a full volume refuses deletes and new results alike, and those results wait in memory.
   - A failure the library causes (restart, shutdown, oversized result, overtime, a lost outcome)
     puts its actionable sentence in `error.message`, which is what Claude Code hands the model.
   - A running task is stored without its arguments.

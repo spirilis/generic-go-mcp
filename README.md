@@ -163,7 +163,7 @@ rationale, the hard-cutover decisions, and a worked wire-to-Go-types example.
 ## Using this library from another project
 
 ```bash
-go get github.com/spirilis/generic-go-mcp@v0.15.0
+go get github.com/spirilis/generic-go-mcp@v0.15.1
 ```
 
 ## Quick Start
@@ -636,8 +636,11 @@ Regardless of that setting, `/register` always rejects non-absolute URIs, fragme
 with no host (`https:///evil.example/cb`, which a browser follows to `evil.example` while the screen
 could name no host). Plain `http` is accepted only to this machine (`localhost`, `127.0.0.0/8`,
 `[::1]`, any port), where native apps such as Claude Code listen (RFC 8252 §7.3); every other host
-must use `https`. Native-app custom schemes are allowed. `POST /admin/clients` applies the same
-checks; clients in `auth.clients` are the operator's choice and are not checked.
+must use `https`. A URI with userinfo (`https://user@host/cb`) or a port but no host
+(`https://:8080/cb`) is refused. Native-app custom schemes are allowed, except when
+`allowedRedirectHosts` is set: then only `http` and `https` URIs are accepted, since a custom
+scheme's "host" says nothing about which app receives the code. `POST /admin/clients` applies the
+same checks; clients in `auth.clients` are the operator's choice and are not checked.
 
 Self-registered clients nobody ever used are removed after a day. `/register` is rate limited
 overall, from any address: 120 registrations at once and 60 a minute after that; over the limit it
@@ -853,6 +856,38 @@ func TestConformance(t *testing.T) {
 
 It needs times kept to the microsecond, accepts times returned in another location, and treats a
 nil slice and an empty one alike. Run it with `-race` too: one subtest overlaps writes and reads.
+
+#### Upgrading to v0.15.1
+
+Fixes, a few of them stricter. No Go API changed.
+
+- **`auth.access.allowedClients`** (and `auth.WithAllowedClients`): an empty entry, or one with
+  leading or trailing spaces, now stops startup. Such an entry never matched a client.
+- **Registered redirect URIs:** userinfo and port-only hosts are refused. With
+  `auth.registration.allowedRedirectHosts` set, custom-scheme URIs are refused too (see "The
+  consent screen"). Clients already registered keep their URIs.
+- **`x-mcp-header`:** a key given twice on a bound path (`{"tenant":"a","tenant":"b"}`) is -32602,
+  as a case variant already was: Go's struct binding merges repeated objects and ignores a later
+  `null`, so the header check and the tool could read different values. A JSON `null` argument
+  never matches a header, empty included. An `x-mcp-header` of `null` refuses every call, as any
+  other non-string one already did; a `type` of `null` is checked as a string, as any other
+  unreadable type already was.
+- **Legacy (`compat`) requests:** a duplicated `Mcp-Param-*` header is a 400, as for modern
+  requests.
+- **CORS:** with auth enabled, `WWW-Authenticate` is exposed to browser clients, so a browser MCP
+  client can read the `resource_metadata` URL from a 401.
+- **`tasks/get`** cancels a task whose input deadline has passed, as `tasks/update` does, rather
+  than reporting it still waiting until the next sweep.
+- Fixed:
+  - **FileStorage:** a refresh token more than an hour old could be deleted by a concurrent sweep
+    while it was being redeemed. A claim that cannot be read is put back.
+  - **Revocation:** a store error part-way no longer leaves access tokens alive behind a 200 on
+    the retry.
+  - **Config:** a misspelled `auth:` key, or an empty `access:`, inside a YAML anchor merged with
+    `<<:` is caught.
+  - **bbolt task store:** expired records and nonces could be skipped by a sweep.
+  - **`subscriptions/listen`** ends when its client can no longer be written to.
+  - **`HTTPTransportConfig.Host`** accepts a bare or bracketed IPv6 address.
 
 #### Upgrading to v0.15.0
 
