@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"reflect"
 	"strings"
@@ -222,13 +224,46 @@ func (t *HTTPTransport) buildMux() *http.ServeMux {
 }
 
 // mcpHandler is the /mcp endpoint: handleMCP, behind the auth middleware when an auth
-// provider is configured.
+// provider is configured, behind the Origin check and CORS handling. Those come first: a
+// browser's CORS preflight carries no Authorization (the middleware would answer it 401, and
+// the browser would never send the real request), and a foreign Origin is a 403 whatever
+// credentials it carries, as the Streamable HTTP binding requires.
 func (t *HTTPTransport) mcpHandler() http.Handler {
 	var h http.Handler = http.HandlerFunc(t.handleMCP)
 	if t.authService != nil {
 		h = t.authService.Middleware(h)
 	}
-	return h
+	return t.originGuard(h)
+}
+
+// originGuard validates Origin (403 when it is present and not allowed), sets the CORS
+// response headers, and answers a preflight (OPTIONS) itself; anything else goes on to next.
+func (t *HTTPTransport) originGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if !t.originAllowed(origin) {
+			logging.Warn("HTTP request rejected: origin not allowed", "origin", origin, "remote_addr", r.RemoteAddr)
+			writeHTTPError(w, http.StatusForbidden, nil, InvalidRequest, "Forbidden: origin not allowed")
+			return
+		}
+		t.setCORSHeaders(w, r, origin)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// isLoopbackHost reports whether a listen host binds only the loopback interface: "localhost",
+// or a loopback IP (127.0.0.0/8, ::1). 0.0.0.0, ::, "" and any other name bind further.
+func isLoopbackHost(host string) bool {
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // Handler binds handler and returns the /mcp endpoint as an http.Handler, for an embedder
@@ -257,6 +292,13 @@ func (t *HTTPTransport) Handler(handler MessageHandler) http.Handler {
 // Start begins the HTTP server
 func (t *HTTPTransport) Start(handler MessageHandler) error {
 	t.handler = handler
+
+	if t.authService == nil && !isLoopbackHost(t.config.Host) {
+		// The default host is 0.0.0.0, so a server without auth answers anyone who can reach
+		// the port. That is right behind an authenticating proxy, and wrong on a laptop.
+		logging.Warn("HTTP transport has no authentication and listens beyond loopback: anyone who can reach this port can call every tool; set host to 127.0.0.1, or configure auth",
+			"host", t.config.Host, "port", t.config.Port)
+	}
 
 	t.server = &http.Server{
 		Addr:    fmt.Sprintf("%s:%d", t.config.Host, t.config.Port),
@@ -306,24 +348,9 @@ func (t *HTTPTransport) Stop() error {
 func (t *HTTPTransport) handleMCP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 
-	// Wrap response writer to capture details
+	// Wrap response writer to capture details. The Origin check, CORS headers and the
+	// preflight answer happened in originGuard, in front of any auth middleware.
 	recorder := newResponseRecorder(w)
-
-	origin := r.Header.Get("Origin")
-	if !t.originAllowed(origin) {
-		logging.Warn("HTTP request rejected: origin not allowed", "origin", origin, "remote_addr", r.RemoteAddr)
-		recorder.Header().Set("Content-Type", "application/json")
-		recorder.WriteHeader(http.StatusForbidden)
-		recorder.Write(NewErrorResponse(nil, &RPCError{Code: InvalidRequest, Message: "Forbidden: origin not allowed"}))
-		return
-	}
-
-	t.setCORSHeaders(recorder, r, origin)
-
-	if r.Method == http.MethodOptions {
-		recorder.WriteHeader(http.StatusOK)
-		return
-	}
 
 	// Trace: Log request details
 	if logging.IsTraceEnabled() {
@@ -634,6 +661,34 @@ func stringFromRaw(raw json.RawMessage) (string, bool) {
 	return s, true
 }
 
+// isMirroredHeader reports whether a canonical header name carries a body value this
+// transport or the mcp package checks: the standard request headers and every Mcp-Param-*.
+func isMirroredHeader(canonical string) bool {
+	switch canonical {
+	case textproto.CanonicalMIMEHeaderKey(ProtocolVersionHeader),
+		textproto.CanonicalMIMEHeaderKey(MethodHeader),
+		textproto.CanonicalMIMEHeaderKey(NameHeader):
+		return true
+	}
+	return strings.HasPrefix(canonical, ParamHeaderPrefix) // already in canonical form
+}
+
+// duplicatedMirroredHeader finds a mirrored header given more than once, counting names that
+// differ only in case as one (net/http canonicalizes them; a hand-built Header may not have).
+func duplicatedMirroredHeader(h http.Header) (string, bool) {
+	counts := make(map[string]int)
+	for name, vals := range h {
+		c := textproto.CanonicalMIMEHeaderKey(name)
+		if !isMirroredHeader(c) {
+			continue
+		}
+		if counts[c] += len(vals); counts[c] > 1 {
+			return c, true
+		}
+	}
+	return "", false
+}
+
 // collectHeaders gathers the headers relevant to MCP-level (as opposed to
 // transport-level) validation — chiefly Mcp-Param-* headers mirroring
 // x-mcp-header-annotated tool parameters, which only the mcp package (holder of tool
@@ -720,6 +775,13 @@ func (t *HTTPTransport) handlePost(w http.ResponseWriter, r *http.Request) {
 	// revision where they don't exist would reject every legacy call before the
 	// compatibility layer ever saw it.
 	if req.Method != "initialize" && !legacy {
+		// A mirrored header sent more than once is ambiguous: an intermediary may route on
+		// one copy while this server checks another. No conforming client sends one twice.
+		if name, dup := duplicatedMirroredHeader(r.Header); dup {
+			logging.Debug("HTTP header validation failed: duplicated header", "header", name, "remote_addr", r.RemoteAddr)
+			writeHTTPError(w, http.StatusBadRequest, req.ID, HeaderMismatch, fmt.Sprintf("header %s is present more than once", name))
+			return
+		}
 		if verr := t.validateHeaders(r, req); verr != nil {
 			logging.Debug("HTTP header validation failed", "error", verr, "remote_addr", r.RemoteAddr)
 			writeHTTPError(w, http.StatusBadRequest, req.ID, HeaderMismatch, verr.Error())

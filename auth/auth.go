@@ -59,6 +59,15 @@ type AuthService struct {
 
 	// pressure throttles the sweep /register runs at the client cap.
 	pressure pressureSweep
+
+	// registrations rate-limits /register.
+	registrations registrationLimiter
+
+	// allowedClients, when non-nil, are the only clients whose tokens are accepted.
+	allowedClients map[string]bool
+
+	// clock, when set by a test, stands in for time.Now where a grant compares times.
+	clock func() time.Time
 }
 
 // openConfiguredStorage opens the store auth.storage names.
@@ -152,6 +161,17 @@ func NewAuthService(cfg *config.AuthConfig, opts ...Option) (_ *AuthService, err
 		identityMaxAge:       resolved.IdentityMaxAge,
 		trustedClients:       make(map[string]bool, len(cfg.Clients)),
 		allowedRedirectHosts: allowedHosts,
+	}
+	var allowed []string
+	if cfg.Access != nil {
+		allowed = append(allowed, cfg.Access.AllowedClients...)
+	}
+	allowed = append(allowed, o.allowedClients...)
+	if len(allowed) > 0 {
+		svc.allowedClients = make(map[string]bool, len(allowed))
+		for _, id := range allowed {
+			svc.allowedClients[id] = true
+		}
 	}
 
 	// Rules that admit everyone (including the legacy empty allowlist) and providers no rule
@@ -269,6 +289,21 @@ type RefreshToken struct {
 	// in again within identityMaxAge of the upgrade. It lives on the token, not the user, so
 	// the refresh grant never rewrites a user record a concurrent login may be updating.
 	LegacyAgeFrom time.Time `json:"legacy_age_from,omitzero"`
+
+	// FamilyID names the sign-in this token descends from: set when a code is redeemed and
+	// carried through every rotation. Empty for a token issued before v0.15.0.
+	FamilyID string `json:"family_id,omitempty"`
+	// AccessKey is the storage key of the access token issued together with this one, revoked
+	// with the family.
+	AccessKey string `json:"access_key,omitempty"`
+	// Prev is the key of the tombstone left by the token this one replaced, deleted when this
+	// one is rotated in turn, so a family holds at most one tombstone.
+	Prev string `json:"prev,omitempty"`
+	// Next is set on a tombstone: the key of the token it was exchanged for. A tombstone is
+	// stored under tombstoneKey, never under a key a presented token is looked up by, and its
+	// CreatedAt is when it was rotated. Presenting a rotated token is a replay (see
+	// SECURITY-DESIGN-DECISIONS.md).
+	Next string `json:"next,omitempty"`
 }
 
 // RegisteredClient represents an OAuth client (dynamic or static)
@@ -288,6 +323,11 @@ type RegisteredClient struct {
 	// Empty for self-registered clients, and for static clients stored before v0.14.1.
 	Source    string    `json:"source,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+	// NeverUsed is set on a self-registered client until its first authorization code is
+	// issued. At the client cap, such clients older than a quarter hour are evicted whatever
+	// pending authorizations name them. Unset on clients stored before v0.15.0, which that
+	// eviction therefore never touches.
+	NeverUsed bool `json:"never_used,omitempty"`
 }
 
 // Values of RegisteredClient.Source.
@@ -396,10 +436,18 @@ func (svc *AuthService) authenticateClient(ctx context.Context, clientID, client
 	if client == nil || err != nil {
 		return "invalid_client", "Unknown client"
 	}
+	if !svc.clientAllowed(clientID) {
+		return "unauthorized_client", "This server does not accept this client"
+	}
 	if client.ClientSecret != "" && !verifySecret(clientSecret, client.ClientSecret) {
 		return "invalid_client", "Invalid client credentials"
 	}
 	return "", ""
+}
+
+// clientAllowed reports whether tokens issued to clientID are accepted (allowedClients).
+func (svc *AuthService) clientAllowed(clientID string) bool {
+	return svc.allowedClients == nil || svc.allowedClients[clientID]
 }
 
 // validateRedirectURI checks if a redirect URI matches one of the registered URIs

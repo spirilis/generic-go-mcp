@@ -99,6 +99,19 @@ type ServerConfig struct {
 	// declares the extension. nil changes nothing. Call Server.Close at shutdown. See
 	// TaskConfig.
 	Tasks *TaskConfig
+
+	// CanSubscribe, when set, decides whether the caller of a subscriptions/listen request may
+	// receive notifications/resources/updated for uri (ctx is the listen request's, so it
+	// carries the caller's identity). URIs it refuses are left out of the acknowledgment, as
+	// are URIs past the first 256 of one listen; the listen itself still opens. nil allows
+	// every URI.
+	CanSubscribe func(ctx context.Context, uri string) bool
+
+	// MaxListensPerPrincipal is how many concurrent subscriptions/listen one principal may
+	// hold before its oldest is closed; 0 means 16. Raise it for an identity many clients
+	// share (a service account), whose clients would otherwise keep closing each other's
+	// listens. It applies only with PrincipalFromContext set.
+	MaxListensPerPrincipal int
 }
 
 // Server implements the MCP protocol (2026-07-28): a stateless request router over a
@@ -132,7 +145,8 @@ func NewServer(registry *ToolRegistry, resourceRegistry *ResourceRegistry, confi
 		if config.Instructions != "" {
 			cfg.Instructions = config.Instructions
 		}
-		cfg.RequestStateKey = config.RequestStateKey
+		// A copy: the caller's slice must not change what this server signs with later.
+		cfg.RequestStateKey = append([]byte(nil), config.RequestStateKey...)
 		cfg.RequestStateTTL = config.RequestStateTTL
 		cfg.PrincipalFromContext = config.PrincipalFromContext
 		cfg.RolesFromContext = config.RolesFromContext
@@ -143,11 +157,16 @@ func NewServer(registry *ToolRegistry, resourceRegistry *ResourceRegistry, confi
 		cfg.Skills = config.Skills
 		cfg.SkillsDirectoryRead = config.SkillsDirectoryRead
 		cfg.Tasks = config.Tasks
+		cfg.CanSubscribe = config.CanSubscribe
+		cfg.MaxListensPerPrincipal = config.MaxListensPerPrincipal
 	}
 	if len(cfg.AdvertisedVersions) == 0 {
 		cfg.AdvertisedVersions = SupportedVersions
 	}
 	keyConfigured := len(cfg.RequestStateKey) > 0
+	if weakRequestStateKey(cfg.RequestStateKey) {
+		logging.Warn("RequestStateKey is shorter than 32 bytes; use 32 random bytes", "bytes", len(cfg.RequestStateKey))
+	}
 	if !keyConfigured {
 		key := make([]byte, 32)
 		_, _ = rand.Read(key)
@@ -170,6 +189,9 @@ func NewServer(registry *ToolRegistry, resourceRegistry *ResourceRegistry, confi
 	}
 
 	broker := newBroker()
+	if cfg.MaxListensPerPrincipal > 0 {
+		broker.perPrincipalCap = cfg.MaxListensPerPrincipal
+	}
 	registry.onChange = broker.notifyToolsListChanged
 	resourceRegistry.onChange = broker.notifyResourcesListChanged
 	resourceRegistry.onUpdate = broker.notifyResourceUpdated

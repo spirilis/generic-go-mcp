@@ -10,6 +10,8 @@ type AuthorizationServerMetadata struct {
 	Issuer                            string   `json:"issuer"`
 	AuthorizationEndpoint             string   `json:"authorization_endpoint"`
 	TokenEndpoint                     string   `json:"token_endpoint"`
+	RevocationEndpoint                string   `json:"revocation_endpoint,omitempty"`
+	RevocationEndpointAuthMethods     []string `json:"revocation_endpoint_auth_methods_supported,omitempty"`
 	RegistrationEndpoint              string   `json:"registration_endpoint,omitempty"`
 	ScopesSupported                   []string `json:"scopes_supported,omitempty"`
 	ResponseTypesSupported            []string `json:"response_types_supported"`
@@ -38,13 +40,18 @@ func (svc *AuthService) handleAuthServerMetadata(w http.ResponseWriter, r *http.
 		Issuer:                            svc.config.Issuer,
 		AuthorizationEndpoint:             svc.config.Issuer + "/authorize",
 		TokenEndpoint:                     svc.config.Issuer + "/token",
-		RegistrationEndpoint:              svc.config.Issuer + "/register",
+		RevocationEndpoint:                svc.config.Issuer + "/revoke",
+		RevocationEndpointAuthMethods:     []string{"client_secret_post", "none"},
 		ScopesSupported:                   []string{"mcp:tools", "mcp:resources", "mcp:prompts"},
 		ResponseTypesSupported:            []string{"code"},
 		GrantTypesSupported:               []string{"authorization_code", "refresh_token"},
 		TokenEndpointAuthMethodsSupported: []string{"client_secret_post", "none"},
 		CodeChallengeMethodsSupported:     []string{"S256"},
 		RequirePKCE:                       true, // OAuth 2.1 mandatory
+	}
+
+	if svc.config.Registration.RegistrationEnabled() {
+		metadata.RegistrationEndpoint = svc.config.Issuer + "/register"
 	}
 
 	w.Header().Set("Content-Type", "application/json")

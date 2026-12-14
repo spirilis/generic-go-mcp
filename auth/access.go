@@ -24,9 +24,10 @@ type Role struct {
 type Option func(*serviceOptions)
 
 type serviceOptions struct {
-	roles     []Role
-	adminRole string
-	storage   Storage
+	roles          []Role
+	adminRole      string
+	storage        Storage
+	allowedClients []string
 }
 
 // WithRoles declares the roles this application understands.
@@ -49,6 +50,13 @@ func WithRoles(roles ...Role) Option {
 // changed (see "Upgrading to v0.12.0" in the README) is skipped.
 func WithStorage(s Storage) Option {
 	return func(o *serviceOptions) { o.storage = s }
+}
+
+// WithAllowedClients restricts the service to clients with these IDs, in addition to any in
+// auth.access.allowedClients: tokens issued to any other client are refused (see
+// config.AccessConfig.AllowedClients).
+func WithAllowedClients(ids ...string) Option {
+	return func(o *serviceOptions) { o.allowedClients = append(o.allowedClients, ids...) }
 }
 
 // WithAdminRole makes the admin API (/admin/clients) available to principals holding role,
@@ -87,6 +95,7 @@ type Principal struct {
 	// username.
 	ID       string
 	UserID   string // the auth store's user id
+	ClientID string // the OAuth client the request's token was issued to; empty outside Middleware
 	Provider string
 	Subject  string
 	Username string
@@ -231,10 +240,6 @@ func compileAccess(res *config.ResolvedAuth, declared []Role, adminRole string) 
 
 // warn logs the startup warnings for configurations that are valid but easy to get wrong.
 func (ap *accessPolicy) warn(res *config.ResolvedAuth) {
-	if len(res.UnknownKeys) > 0 {
-		logging.Warn("auth: the configuration has keys nothing reads; check their spelling",
-			"keys", strings.Join(res.UnknownKeys, ", "))
-	}
 	ruled := make(map[string]bool)
 	for _, r := range ap.rules {
 		ruled[r.provider] = true

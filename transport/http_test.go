@@ -30,7 +30,7 @@ func newTestTransport(handler MessageHandler) *HTTPTransport {
 
 func doRequest(tr *HTTPTransport, req *http.Request) *http.Response {
 	rec := httptest.NewRecorder()
-	tr.handleMCP(rec, req)
+	tr.mcpHandler().ServeHTTP(rec, req)
 	return rec.Result()
 }
 

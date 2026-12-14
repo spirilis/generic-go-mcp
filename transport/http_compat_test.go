@@ -225,7 +225,7 @@ func TestGetOpensSSEStreamAndExitsOnClientDisconnect(t *testing.T) {
 
 	handlerDone := make(chan struct{})
 	go func() {
-		tr.handleMCP(rec, req)
+		tr.mcpHandler().ServeHTTP(rec, req)
 		close(handlerDone)
 	}()
 
@@ -270,7 +270,7 @@ func TestGetExitsWhenSessionTerminated(t *testing.T) {
 
 	handlerDone := make(chan struct{})
 	go func() {
-		tr.handleMCP(rec, req)
+		tr.mcpHandler().ServeHTTP(rec, req)
 		close(handlerDone)
 	}()
 

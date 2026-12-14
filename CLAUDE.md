@@ -145,6 +145,13 @@ Handles JSON-RPC 2.0 message parsing, validation, and routing. Manages tool defi
 - Resource templates: RFC 6570 compilation and URI-to-variable matching (`mcp/templates.go`), which
   is hand-rolled rather than taken from a library so `mcp` stays pure standard library
 - Optional completion provider plumbing (`mcp/completion.go`)
+- MRTR `requestState` signs the input keys a retry may answer (`k`, `allowedInputKeys`); any other
+  `inputResponses` key is dropped before the tool runs (`filterInputResponses`), max 16 keys / 1 MiB
+- `subscriptions/listen` caps (256 URIs, 16 per principal (`MaxListensPerPrincipal`), 1024 total; the oldest listen is closed,
+  never a refusal), a per-URI index for `resources/updated`, and the optional
+  `ServerConfig.CanSubscribe`
+- `x-mcp-header` checks refuse case-variant argument keys on a bound path and compare integers
+  exactly within ±(2^53−1); duplicated mirrored headers are a 400 (`transport/http.go`)
 - Continuation hooks over MRTR (`mcp/continuation.go`) and the opt-in MCP Tasks extension
   (`mcp/tasks.go`, `mcp/taskstore.go`, `mcp/taskstore_bolt.go`). The bbolt task store is why `mcp`
   imports `go.etcd.io/bbolt`
@@ -188,7 +195,20 @@ Implements authentication and authorization for HTTP/SSE mode.
   (`consentSubject` folds the destination into the user argument, so `auth.Storage` and every
   sweep stay unchanged): a client with several redirect hosts is asked about each (v0.14.1).
 - At the 2000-client cap `/register` sweeps registrations unused for 15 minutes before refusing
-  (`relieveClientPressure`); the `Sweeper` contract itself is unchanged (v0.14.1).
+  (`relieveClientPressure`); the `Sweeper` contract itself is unchanged (v0.14.1). It also evicts
+  `NeverUsed` registrations (no code ever issued) older than 15 minutes even when a pending
+  `/authorize` names them, and `/register` is rate limited overall (`registrationLimiter`, 120 burst then 60/min, 429; no
+  per-address limit, since behind a proxy every request shares one address) (v0.15.0).
+- Codes and tokens are stored under `tokenKey` (`sha256:` + hash), the record holding the hash too;
+  `lookupByToken` falls back to the plaintext key for pre-v0.15.0 records, never for a value with
+  `:` (remove after 2027-01-31). Code redemption and refresh rotation claim the record through the
+  optional `TokenTaker` (get+delete fallback). A rotated refresh token is kept as a tombstone under
+  `tombstoneKey` (a key no presented token is looked up by, so a store dropping fields cannot revive
+  it); a replay is refused, and after `replayGrace` (60s) also revokes the family. That grace is an
+  intentional decision recorded in SECURITY-DESIGN-DECISIONS.md, along with the other behaviours
+  analyzers tend to report: keep that file current. RFC 7009 `/revoke`; PKCE is S256 only;
+  `http` redirect URIs only to loopback; `auth.registration.enabled`, `auth.access.allowedClients`
+  (`Principal.ClientID`); every unknown `auth:` key fails startup (v0.15.0).
 - Token persistence (BoltDB by default; `auth.WithStorage` plugs in any `auth.Storage`, checked
   by the `auth/storagetest` conformance suite. Optional `Sweeper` / `UserIterator` interfaces.)
 - `auth.FileStorage` (`auth/filestorage.go`, `auth.storage.type: file` + `dir`): a directory of

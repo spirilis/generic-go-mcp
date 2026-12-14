@@ -454,13 +454,15 @@ func TestUnknownAuthKeyFailsWhenItWouldOpenTheServer(t *testing.T) {
 	}
 }
 
-// An unknown key that opens nothing is reported but does not stop startup in this release.
-func TestUnknownAuthKeyIsReportedWhenHarmless(t *testing.T) {
+// Any unknown key under auth: stops startup, even one that opens nothing: a misspelt setting
+// is silently a default otherwise. Keys outside auth: are the application's own and are left alone.
+func TestUnknownAuthKeyAlwaysFails(t *testing.T) {
 	a := authFromYAML(t, "auth:\n  enabled: true\n  github:\n    clientId: x\n    clientSecrt: y\n  allowlist:\n    users: [octocat]\n")
 	if got := a.UnknownKeys(); !reflect.DeepEqual(got, []string{"auth.github.clientSecrt"}) {
 		t.Errorf("UnknownKeys = %v, want [auth.github.clientSecrt]", got)
 	}
-	if _, err := a.Resolve(); err != nil {
-		t.Errorf("Resolve: %v; want success, the allowlist still restricts access", err)
+	_, err := a.Resolve()
+	if err == nil || !strings.Contains(err.Error(), "auth.github.clientSecrt") {
+		t.Errorf("Resolve: %v; want an error naming auth.github.clientSecrt", err)
 	}
 }

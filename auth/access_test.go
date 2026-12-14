@@ -301,9 +301,9 @@ func TestMiddlewarePrincipal(t *testing.T) {
 		want  Principal
 		login string
 	}{
-		{"github", gh, Principal{ID: "github:octocat", UserID: "u-gh", Provider: "github", Subject: "1", Username: "OctoCat",
+		{"github", gh, Principal{ID: "github:octocat", UserID: "u-gh", ClientID: "client-1", Provider: "github", Subject: "1", Username: "OctoCat",
 			Groups: []string{"acme", "acme/devs"}, Roles: []string{"writer"}}, "OctoCat"},
-		{"oidc keyed by sub", oidc, Principal{ID: "corp:0b5c-sub", UserID: "u-corp", Provider: "corp", Subject: "0b5c-sub",
+		{"oidc keyed by sub", oidc, Principal{ID: "corp:0b5c-sub", UserID: "u-corp", ClientID: "client-1", Provider: "corp", Subject: "0b5c-sub",
 			Username: "jdoe", Email: "j@example.com", EmailVerified: true, Name: "J Doe",
 			Groups: []string{"mcp-admins"}, Roles: []string{"admin", "writer"}}, "jdoe"},
 	}

@@ -98,6 +98,17 @@ type RegistrationConfig struct {
 	// an attacker's host from harvesting codes; this list is a second, stricter layer for
 	// deployments whose client population is known in advance.
 	AllowedRedirectHosts []string `yaml:"allowedRedirectHosts,omitempty"`
+
+	// Enabled turns /register on or off. Unset means on, which MCP connectors such as
+	// claude.ai need: they register themselves. Off, /register is not served and the server
+	// metadata names no registration_endpoint; clients from auth.clients and the admin API
+	// still sign in.
+	Enabled *bool `yaml:"enabled,omitempty"`
+}
+
+// RegistrationEnabled reports whether /register is served (Enabled unset or true).
+func (r RegistrationConfig) RegistrationEnabled() bool {
+	return r.Enabled == nil || *r.Enabled
 }
 
 // GitHubConfig represents GitHub OAuth provider configuration

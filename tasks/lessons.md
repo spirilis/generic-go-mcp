@@ -65,3 +65,24 @@ records, and a test with 700 expired records showed it does not.
 
 **Rule.** Label a finding from reading as unconfirmed, write its failing test first, and strike it
 when the test passes.
+
+## Audit findings stay out of the repository (2026-12-13)
+
+**Correction.** While committing v0.14.1, the user said not to push the third-party audit
+ document. The same reasoning covered my own verification write-up, which details
+issues that were still open.
+
+**Rule.** Documents that describe unfixed weaknesses (audits, verification notes, private
+recommendations naming consumers) stay untracked. Docs and commit messages that are committed
+describe fixes, not what remains open, and never link to those files. Before committing, grep
+tracked files for references to them.
+
+## Intentional security trade-offs are written down for analyzers (2026-12-13)
+
+**Instruction.** When the user accepted a trade-off (the 60-second refresh-replay grace), they
+asked for it to be recorded in a root document, so later bug and security analyzers do not report
+it as a flaw.
+
+**Rule.** Any deliberate behaviour that looks like a weakness goes into
+SECURITY-DESIGN-DECISIONS.md: what it does, why, where it lives, and its bounds and known gaps,
+stated honestly. Keep that file current when such behaviour changes.

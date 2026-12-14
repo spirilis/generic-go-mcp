@@ -333,6 +333,10 @@ func (m *taskManager) restore() error {
 			m.finishLocked(rec, now, TaskStatusFailed, msgRestarted, taskFailure(msgRestarted))
 		}
 	}
+	// A task whose input deadline passed while the server was down is cancelled now, as the
+	// sweep would have, rather than waiting up to a sweep interval for its answer; finished
+	// tasks past their Retention go the same way.
+	m.sweepLocked(now)
 	m.armSweepLocked()
 	return nil
 }
@@ -470,9 +474,13 @@ func (m *taskManager) start(ctx context.Context, tool Tool, req *ToolRequest, pr
 		r, err := run.result, run.err
 		run.mu.Unlock()
 		if err != nil {
+			if errors.Is(run.ctx.Err(), context.DeadlineExceeded) {
+				// The same answer the task would have given: the tool ran out of its time.
+				return nil, taskFailure(m.overtimeMsg(run)), true
+			}
 			return nil, m.s.toolCallErr(tool.Name, err), true
 		}
-		m.s.signInputRequired(r, principal, tool.Name, req.Arguments)
+		m.s.signInputRequired(r, principal, tool.Name, req.Arguments, req.InputResponses)
 		return r, nil, true
 	}
 	// Still running: promote it, unless nobody could collect the task or use its tool.
@@ -493,6 +501,15 @@ func (m *taskManager) start(ctx context.Context, tool Tool, req *ToolRequest, pr
 			return nil, invalidParamsErr("Unknown tool: %s", tool.Name), true
 		}
 		return nil, &transport.RPCError{Code: transport.InternalError, Message: "Server is shutting down"}, true
+	}
+	if errors.Is(run.ctx.Err(), context.DeadlineExceeded) {
+		// MaxRunTime passed before PromoteAfter. The deadline's watch already ran and found no
+		// task to fail, so a task made now would read "working" until the tool returned.
+		// Checked under m.mu: a deadline passing after this check finds the task active.
+		m.mu.Unlock()
+		run.mu.Unlock()
+		run.cancel()
+		return nil, taskFailure(m.overtimeMsg(run)), true
 	}
 	m.active[entry.rec.ID] = entry
 	m.putLocked(entry.rec)
@@ -707,7 +724,10 @@ func (m *taskManager) finishLocked(rec *taskRecord, now time.Time, status, msg s
 
 // trimFinishedLocked drops the oldest finished tasks while they hold more than
 // MaxFinishedBytes, never the one just finished (keep, its client has not collected it yet).
+// The dropped records leave the store in one deleteAll: with bbolt, one transaction and one
+// fsync rather than one per record.
 func (m *taskManager) trimFinishedLocked(keep string) {
+	var dropped []string
 	for m.finishedSize > m.cfg.MaxFinishedBytes && len(m.finished) > 1 {
 		oldest, at := "", time.Time{}
 		for id, ref := range m.finished {
@@ -715,17 +735,17 @@ func (m *taskManager) trimFinishedLocked(keep string) {
 				oldest, at = id, ref.at
 			}
 		}
-		m.dropFinishedLocked(oldest)
+		m.finishedSize -= m.finished[oldest].size
+		delete(m.finished, oldest)
+		delete(m.unsaved, oldest)
+		dropped = append(dropped, oldest)
 		logging.Info("finished task dropped early: MaxFinishedBytes reached", "task", shortTaskID(oldest))
 	}
-}
-
-func (m *taskManager) dropFinishedLocked(id string) {
-	m.finishedSize -= m.finished[id].size
-	delete(m.finished, id)
-	delete(m.unsaved, id)
-	if err := m.store.deleteAll([]string{id}); err != nil {
-		logging.Error("task store delete failed", "task", shortTaskID(id), "error", err)
+	if len(dropped) == 0 {
+		return
+	}
+	if err := m.store.deleteAll(dropped); err != nil {
+		logging.Error("task store delete failed", "tasks", len(dropped), "error", err)
 	}
 }
 
@@ -797,10 +817,15 @@ func (m *taskManager) sweepLocked(now time.Time) {
 	}
 	for _, e := range m.active {
 		if e.rec.Status == TaskStatusInputRequired && now.After(e.rec.ExpiresAt) {
-			m.finishLocked(e.rec, now, TaskStatusCancelled,
-				fmt.Sprintf("No answer arrived within %s; the task was cancelled.", m.cfg.InputTimeout), nil)
+			m.expireInputLocked(e.rec, now)
 		}
 	}
+}
+
+// expireInputLocked cancels a task whose input never came within InputTimeout.
+func (m *taskManager) expireInputLocked(rec *taskRecord, now time.Time) {
+	m.finishLocked(rec, now, TaskStatusCancelled,
+		fmt.Sprintf("No answer arrived within %s; the task was cancelled.", m.cfg.InputTimeout), nil)
 }
 
 // cancelTool ends the work a removed tool still has: Unregister removes a tool for good (oura
@@ -1049,6 +1074,14 @@ func (s *Server) handleTasksUpdate(ctx context.Context, meta *RequestMeta, param
 	}
 	rec := e.rec
 	if rec.Status != TaskStatusInputRequired {
+		m.mu.Unlock()
+		return &emptyResult{}, nil
+	}
+	if now.After(rec.ExpiresAt) {
+		// Past its input deadline, and not yet swept: it is cancelled now, as the sweep would
+		// have, and the answers are not applied. The acknowledgement is the one an answer to
+		// a finished task gets; tasks/get then reads cancelled.
+		m.expireInputLocked(rec, now)
 		m.mu.Unlock()
 		return &emptyResult{}, nil
 	}

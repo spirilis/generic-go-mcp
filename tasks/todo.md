@@ -1,3 +1,63 @@
+# v0.15.0: the remaining verified audit items (2026-12-13) — DONE (uncommitted, untagged)
+
+Plan: ~/.claude/plans/take-a-look-at-federated-rose-of-26683c2b-ca65-56aa-a026-ca6b66efa06b.md (approved).
+User decisions: token hashing in one release; refresh replay gets a 60s grace (recorded in
+SECURITY-DESIGN-DECISIONS.md). Audit files stay untracked. Each item: failing test first.
+
+- [x] A1 M-01: hash codes, access and refresh tokens (sha256: keys, plaintext fallback without ':')
+- [x] A2 H-03: optional TokenTaker (Bolt tx, File rename claim), storagetest checks; delete refresh on failed re-check
+- [x] A3 refresh families, 60s replay grace, RFC 7009 /revoke
+- [x] B1 auth.registration.enabled
+- [x] B2 Principal.ClientID, allowedClients / WithAllowedClients
+- [x] B3 H-05: S256 only, challenge format, constant time
+- [x] B4 M-03: http redirects on loopback only
+- [x] B5 H-12: unknown auth: keys always fail startup
+- [x] B6 H-02: UsedAt eviction at pressure, /register rate limit (429)
+- [x] C1 H-07: signed input keys, strip unasked responses, caps, key copy
+- [x] C2 H-08: reverse index, subscription caps, CanSubscribe, -32602 on bad params
+- [x] C3 M-09: run.ctx before promotion, expired input_required cancelled, batched trim
+- [x] C4 H-06 strict: duplicate headers 400, case-duplicate args -32602, integer compare
+- [x] D1 M-08: Origin/OPTIONS before auth, warn on open non-loopback bind
+- [x] E docs: SECURITY-DESIGN-DECISIONS.md, README upgrade notes, CLAUDE.md, HTTP-TRANSPORT.md
+- [x] Conformance runs unchanged
+
+## Review
+
+- **Tests:** every new behaviour test is red with its fix reverted.
+  - Checked by a mutation script after review: 16 mutations, plus the limiter and listen-knob tests.
+  - `TestRefreshWithoutTokenTaker` is a no-regression test.
+  - The concurrency tests use a slow-read store wrapper, so a missing atomic take fails them
+    deterministically.
+  - Nothing was struck.
+- **Added after review:**
+  - `ServerConfig.MaxListensPerPrincipal`;
+  - `FileStorage.take` no longer creates a temp file per miss;
+  - the decisions file states the two-rotation gap in replay detection;
+  - `go test -race -count=5` for mcp, compat and auth passes.
+- `go test -race -count=1 ./...` and `go vet ./...` pass.
+- Conformance is identical to v0.14.1:
+  - `server-stateless` 29/29, all `tasks-*`, every `input-required-result-*`, and `http-header-validation` 14/14;
+  - known exceptions only: `tasks-required-task-error`, `input-required-result-non-tool-request`,
+    and the two MRTR warnings;
+  - skills 32/6/7 as 2026-07-28 and 30/6/7 as 2025-11-25.
+- C1–C4 and D1 were done by an agent in a worktree and copied in (the file sets were disjoint).
+- Changed from the plan:
+  - **Tombstones** live under a separate key (`tombstoneKey`), not as a field on the original record,
+    so a store that drops unknown fields can never revive a rotated token. Rotation time is the
+    tombstone's `CreatedAt`.
+  - **`NeverUsed` flag:** eviction at the cap uses a `NeverUsed` flag set at registration, not a
+    `UsedAt` stamp, so clients from before v0.15.0 are never touched.
+  - **Rate limit:** global only, 120 burst then 60/min, chosen by the user. A per-address
+    bucket would apply to everyone behind an ingress. About 1 req/s sustained can still make
+    connectors wait (429); the cap cannot fill.
+  - **Agent deviations:**
+    - an empty principal is exempt from the per-principal listen cap;
+    - a lone case-variant key is refused;
+    - integers outside ±(2^53−1) never match.
+  - **Compat:** the agent found that a listen closed under the caps leaked its closing response to
+    legacy streams as an `id:1` result. Fixed in `compat/listen.go`, with a test.
+- Not done: a manual browser OAuth run (needs a real GitHub app).
+
 # v0.14.1: fixes from the verified Gemini audit (2026-12-13) — DONE, v0.14.1
 
 Ask (user): confirm GEMINI-NEON-ANALYSIS.md, offer fixes, analyse breaking changes, rank urgency.

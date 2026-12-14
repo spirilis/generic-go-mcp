@@ -120,10 +120,10 @@ not implemented. Both are optional, Claude Code polls instead, and the listen ac
 `taskIds`, which tells a client none were agreed. Neither are 2025-11-25 core Tasks, nor helpers for
 URL-mode elicitation.
 
-The `subscriptions/listen` **graceful-closure response** is also unimplemented. The spec SHOULDs
-that a server-initiated teardown reply to the still-open listen request with an empty
-`{"resultType":"complete"}` before closing; this library always treats termination as the
-abrupt-disconnect case and writes no final response. A client must not wait for one.
+The `subscriptions/listen` **graceful-closure response** is sent only when a listen cap closes an
+older listen (v0.15.0): that listen gets an empty `{"resultType":"complete"}`. Every other teardown,
+shutdown included, is the abrupt-disconnect case with no final response, so a client must not wait
+for one.
 
 See [GOLANG-MCP-CONVERT-TO-2026-07-28.md](GOLANG-MCP-CONVERT-TO-2026-07-28.md) for the full design
 rationale, the hard-cutover decisions, and a worked wire-to-Go-types example.
@@ -163,7 +163,7 @@ rationale, the hard-cutover decisions, and a worked wire-to-Go-types example.
 ## Using this library from another project
 
 ```bash
-go get github.com/spirilis/generic-go-mcp@v0.14.1
+go get github.com/spirilis/generic-go-mcp@v0.15.0
 ```
 
 ## Quick Start
@@ -634,20 +634,70 @@ compared case-insensitively with any port and path accepted, and a malformed ent
 Regardless of that setting, `/register` always rejects non-absolute URIs, fragments, and the
 `javascript:`, `data:`, `vbscript:`, `file:`, `blob:` and `about:` schemes, and `http`/`https` URIs
 with no host (`https:///evil.example/cb`, which a browser follows to `evil.example` while the screen
-could name no host). Native-app custom schemes are allowed (RFC 8252). `POST /admin/clients` applies
-the same checks.
+could name no host). Plain `http` is accepted only to this machine (`localhost`, `127.0.0.0/8`,
+`[::1]`, any port), where native apps such as Claude Code listen (RFC 8252 §7.3); every other host
+must use `https`. Native-app custom schemes are allowed. `POST /admin/clients` applies the same
+checks; clients in `auth.clients` are the operator's choice and are not checked.
 
-Self-registered clients nobody ever used are removed after a day. Once 2000 have piled up,
-`/register` first removes those unused for a quarter hour (at most once a minute) and only refuses
-if that frees nothing, so a trickle of anonymous registrations can no longer lock new clients out.
+Self-registered clients nobody ever used are removed after a day. `/register` is rate limited
+overall, from any address: 120 registrations at once and 60 a minute after that; over the limit it
+answers 429 with `Retry-After`. Once 2000 self-registered clients have piled up, `/register` first
+removes (at most once a minute) those unused for a quarter hour, and every registration that has
+never received an authorization code and is over a quarter hour old, even when a pending
+`/authorize` names it. At that rate never-used registrations cannot fill the cap, so it cannot lock
+new connectors out. Someone sending about a registration a second can still make them wait (429)
+for as long as they keep it up; a client that does not retry after a 429 then needs adding again.
+
+**Turning registration off, or accepting only some clients.** A server whose clients are known in
+advance (a web UI of its own, say) does not need `/register` at all:
+
+```yaml
+auth:
+  registration:
+    enabled: false          # /register is not served; the metadata names no registration_endpoint
+  access:
+    allowedClients: [my-ui] # only tokens issued to these client IDs are accepted
+    rules: [...]
+```
+
+`allowedClients` (or `auth.WithAllowedClients("my-ui")` in Go; the two add up) refuses any other
+client at `/authorize`, before the user signs in, and at `/token` (`unauthorized_client`), and
+answers 403 at the protected endpoints for a token issued to one. Unset, every client is accepted.
+`Principal.ClientID` names the client a request's token was issued to.
 
 A client removed from `auth.clients` is deleted from the store at the next start, so its secret stops
 working. Static clients stored before v0.14.1 do not record whether config or `/admin/clients` made
 them; one that is not in `auth.clients` is kept and named in a startup warning, and can be removed
 with `DELETE /admin/clients/{id}`.
 
-A key under `auth:` that no setting reads (a misspelling such as `allowList`) is logged at startup.
-In the legacy form, where losing the allowlist would admit every GitHub account, it stops startup.
+A key under `auth:` that no setting reads (a misspelling such as `allowList`) stops startup, with
+an error naming it. Keys outside `auth:` are the application's own and are not checked.
+
+PKCE is S256 only: `/authorize` refuses `code_challenge_method=plain` and any challenge that is
+not 43 base64url characters, as the server metadata (`code_challenge_methods_supported: ["S256"]`)
+always said.
+
+#### Tokens at rest, rotation and revocation
+
+Authorization codes, access tokens and refresh tokens are stored under `sha256:` and the hash of
+their value, and the record holds the hash too, so a copy of the store (a backup, a volume
+snapshot) is not a set of working credentials. `auth.GetAccessTokenFromContext(ctx).Token` is still
+the bearer token the request presented. Tokens stored before v0.15.0 keep working until they
+expire.
+
+Every refresh rotates the refresh token, and of two concurrent refreshes with one token exactly one
+succeeds, also across replicas sharing a store. The rotated token is kept as a tombstone, so
+presenting it again is recognized as a replay and refused. A replay more than 60 seconds after the
+rotation also revokes the sign-in (the current refresh token and the access tokens issued with it).
+Within 60 seconds it revokes nothing, because a client retrying after a lost response, or two
+processes sharing one credential, does exactly that. See
+[SECURITY-DESIGN-DECISIONS.md](SECURITY-DESIGN-DECISIONS.md).
+
+`<issuer>/revoke` (RFC 7009, advertised as `revocation_endpoint`) lets a client sign out: `token`
+plus `client_id` (and `client_secret` for a confidential client), form-encoded. A refresh token
+revokes its sign-in; an access token only itself; `token_type_hint` only changes which is looked
+up first. An unknown or expired token answers 200 as the RFC requires, another client's token is
+refused with `unauthorized_client`, and a store that cannot answer is a 503.
 
 `/register` reads RFC 7591 metadata as clients send it: `scope` is one space-separated string (an array
 is accepted too). A client asking for `token_endpoint_auth_method: "none"` is registered as a public
@@ -777,6 +827,15 @@ Two optional interfaces matter:
   run concurrently (one transaction, or idempotent deletes).
 - **`auth.UserIterator`** (`ForEachUser(ctx, fn)`). It lets startup refuse a provider whose
   issuer changed (see "Upgrading to v0.12.0"). Without it the check is skipped, with a warning.
+- **`auth.TokenTaker`** (`TakeAuthCode`, `TakeRefreshToken`): read and delete one record as a
+  single step, so of concurrent callers exactly one gets it and the rest get `ErrTokenNotFound`.
+  Without it a code or refresh token is read and then deleted, and two concurrent redemptions
+  can both succeed.
+
+Persist every field of the records, including ones added later: since v0.15.0 a `RefreshToken`
+carries `FamilyID`, `AccessKey`, `Prev` and `Next`, and a `RegisteredClient` carries `NeverUsed`.
+A store that drops them stays safe (a rotated refresh token never works again), but replay
+revocation and the eviction of never-used registrations then do nothing.
 
 `auth/storagetest` checks an implementation against all of this. It is an ordinary package, so
 your module can import it:
@@ -791,6 +850,56 @@ func TestConformance(t *testing.T) {
 
 It needs times kept to the microsecond, accepts times returned in another location, and treats a
 nil slice and an empty one alike. Run it with `-race` too: one subtest overlaps writes and reads.
+
+#### Upgrading to v0.15.0
+
+Security changes, some of which a deployment notices. No Go API was removed and `auth.Storage` is
+unchanged.
+
+- **Tokens are stored hashed.** Tokens issued before the upgrade keep working until they expire.
+  Tokens issued by v0.15.0 are unknown to v0.14.x: during a rolling update a replica still on
+  v0.14.x answers 401 to them (the client refreshes or signs in again), and **rolling back signs out
+  everyone who signed in since the upgrade.** Prefer a `Recreate` rollout.
+- **Refresh tokens rotate atomically and replays are detected** (see "Tokens at rest, rotation and
+  revocation"). A replay more than 60 seconds after the rotation signs that client out.
+- **PKCE `plain` is refused**, and so is a malformed S256 challenge. Claude, Claude Code and other
+  spec-following clients use S256.
+- **`/register` and `POST /admin/clients` refuse `http` redirect URIs to hosts other than this
+  machine.** Clients already registered keep their URIs.
+- **Any unknown key under `auth:` stops startup** (it was a warning unless it opened the server).
+- **`/register` is rate limited** (120 at once, then 60 a minute, overall) and may answer 429.
+- New: `/revoke`, `auth.registration.enabled`, `auth.access.allowedClients` /
+  `auth.WithAllowedClients`, `Principal.ClientID`, the optional `auth.TokenTaker` (implemented by
+  both library stores, checked by `storagetest`).
+- A custom store should persist the new record fields (see "Your own store").
+- **MRTR:** `requestState` now signs the input keys a retry may answer (the keys asked, plus for a
+  plain `NeedInput` tool the answers it already had), and any other key in `inputResponses` is
+  dropped before the tool sees it, so a client cannot answer a question before it is asked. A
+  plain `NeedInput` client must keep resending every earlier answer, as it always had to. A
+  `requestState` issued before the upgrade has its answers dropped and the tool asks again, for
+  one `RequestStateTTL` (5 minutes by default). More than 16 `inputResponses`, or more than 1 MiB of
+  them, is -32602. `RequestStateKey` is copied, and a key under 32 bytes is logged as weak.
+- **`subscriptions/listen`:** a listen keeps at most 256 URIs (duplicates dropped; the rest are left
+  out of the acknowledgment, which now lists only what is subscribed). A principal keeps at most 16
+  listens (`ServerConfig.MaxListensPerPrincipal` changes it) and the server 1024; past either, the oldest ends with the closing result
+  (`resultType: "complete"`). Unauthenticated servers have no per-principal cap. Malformed params
+  are -32602. New `ServerConfig.CanSubscribe(ctx, uri)` leaves out URIs a caller may not watch.
+- **Tasks:** a call that reaches `MaxRunTime` before `PromoteAfter` is not promoted; it answers
+  -32603 with the overtime message. A task whose input deadline passed is cancelled at restart and on
+  `tasks/update` instead of resuming.
+- **Streamable HTTP:**
+  - A duplicated `Mcp-Name`, `Mcp-Param-*`, `Mcp-Method` or `MCP-Protocol-Version` is a 400.
+  - An argument key that differs only in case from an `x-mcp-header` path segment is -32602:
+    struct binding would read it while the header check did not.
+  - Integer header values must be canonical decimal (`42`, not `+42`, `042` or `42.0`), are
+    compared exactly with the body (a body of `42.0` still matches), and never match outside
+    ±(2^53−1).
+- **HTTP:** the Origin check, CORS headers and preflight now run before the auth middleware, so a
+  browser preflight gets 200 without a token and a foreign Origin gets 403 even with one; this
+  applies to `HTTPTransport.Handler` too. `Start` warns when auth is off and the host is not
+  loopback; the `0.0.0.0` default is unchanged.
+- **`compat`:** a legacy GET stream closed under those listen caps just ends; it is no longer sent a
+  response for a request id the client never used.
 
 #### Upgrading to v0.14.1
 

@@ -441,6 +441,14 @@ func (s *Server) handleToolsCall(ctx context.Context, meta *RequestMeta, params 
 	if len(p.InputResponses) > 0 && p.RequestState == "" {
 		return nil, invalidParamsErr("invalid requestState: inputResponses require the requestState of the request that asked for them")
 	}
+	// A genuine retry answers at most one ask's worth of questions (a plain NeedInput resends
+	// earlier rounds' answers too, but a task holds no more than this either).
+	if len(p.InputResponses) > maxMRTRInputKeys {
+		return nil, invalidParamsErr("too many input responses: at most %d are accepted", maxMRTRInputKeys)
+	}
+	if rawMapBytes(p.InputResponses) > maxMRTRInputBytes {
+		return nil, invalidParamsErr("input responses too large: at most %d bytes are accepted", maxMRTRInputBytes)
+	}
 	principal := s.config.PrincipalFromContext(ctx)
 	var resumed *requestStatePayload
 	if p.RequestState != "" {
@@ -456,8 +464,10 @@ func (s *Server) handleToolsCall(ctx context.Context, meta *RequestMeta, params 
 		Arguments:          p.Arguments,
 		Meta:               meta,
 		ClientCapabilities: meta.ClientCapabilities,
-		InputResponses:     p.InputResponses,
-		RequestState:       p.RequestState,
+		// Only answers to questions this requestState says were asked. The task path copies
+		// these same, filtered answers into a promoted task.
+		InputResponses: filterInputResponses(resumed, p.InputResponses, p.Name),
+		RequestState:   p.RequestState,
 	}
 	if resumed != nil {
 		req.Continuation = resumed.Continuation
@@ -490,7 +500,7 @@ func (s *Server) handleToolsCall(ctx context.Context, meta *RequestMeta, params 
 	if err != nil {
 		return nil, s.toolCallErr(p.Name, err)
 	}
-	s.signInputRequired(result, principal, p.Name, p.Arguments)
+	s.signInputRequired(result, principal, p.Name, p.Arguments, req.InputResponses)
 	return result, nil
 }
 
@@ -510,11 +520,13 @@ func (s *Server) toolCallErr(name string, err error) *transport.RPCError {
 
 // signInputRequired signs the requestState of an input_required result on its way to the
 // client, carrying any continuation inside it. Signing here rather than in NeedInput keeps a
-// ToolRequest free of server state, so a tool can be unit-tested with a bare literal.
-func (s *Server) signInputRequired(result Result, principal, name string, arguments json.RawMessage) {
+// ToolRequest free of server state, so a tool can be unit-tested with a bare literal. accepted
+// is the answers the tool was given on this request: a plain NeedInput's retry may carry them
+// again (see requestStatePayload.AllowedKeys).
+func (s *Server) signInputRequired(result Result, principal, name string, arguments json.RawMessage, accepted InputResponses) {
 	ir, ok := result.(*InputRequiredResult)
 	if !ok || ir.RequestState != "" {
 		return
 	}
-	ir.RequestState = s.signRequestState(principal, name, arguments, ir.Continuation, ir.State)
+	ir.RequestState = s.signRequestState(principal, name, arguments, ir.Continuation, ir.State, allowedInputKeys(ir, accepted))
 }

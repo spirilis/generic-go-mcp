@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,14 +22,19 @@ func (svc *AuthService) RegisterRoutes(mux *http.ServeMux) {
 	// RFC 9728 - Protected Resource Metadata
 	mux.HandleFunc("/.well-known/oauth-protected-resource", svc.handleProtectedResourceMetadata)
 
-	// RFC 7591 - Dynamic Client Registration
-	mux.HandleFunc("/register", svc.handleClientRegistration)
+	// RFC 7591 - Dynamic Client Registration, unless switched off
+	if svc.config.Registration.RegistrationEnabled() {
+		mux.HandleFunc("/register", svc.handleClientRegistration)
+	}
 
 	// OAuth 2.1 Authorization Endpoint
 	mux.HandleFunc("/authorize", svc.handleAuthorize)
 
 	// OAuth 2.1 Token Endpoint
 	mux.HandleFunc("/token", svc.handleToken)
+
+	// RFC 7009 - Token Revocation
+	mux.HandleFunc("/revoke", svc.handleRevoke)
 
 	// Sign-in provider chooser (see chooser.go), and every provider's callback
 	mux.HandleFunc("/authorize/provider", svc.handleChooseProvider)
@@ -83,6 +90,11 @@ func (svc *AuthService) handleAuthorize(w http.ResponseWriter, r *http.Request) 
 	}
 	if !svc.validateRedirectURI(client, redirectURI) {
 		svc.authErrorDirect(w, "invalid_request", "Invalid redirect_uri")
+		return
+	}
+	// Before the user signs in: a client this server does not accept gets no further.
+	if !svc.clientAllowed(clientID) {
+		svc.authErrorDirect(w, "unauthorized_client", "This server does not accept this client")
 		return
 	}
 
@@ -238,21 +250,19 @@ func (svc *AuthService) handleAuthCodeGrant(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// Get authorization code. Only a missing code is invalid_grant: when the store cannot
-	// answer, the code is not consumed and the client may retry.
-	authCode, err := svc.storage.GetAuthCode(r.Context(), code)
+	// Claim the code: whatever happens next, it cannot be redeemed twice, here or at another
+	// replica. Only a missing code is invalid_grant: when the store cannot answer, the code is
+	// not consumed and the client may retry.
+	authCode, err := svc.takeAuthCode(r.Context(), code)
 	if err != nil && !errors.Is(err, ErrTokenNotFound) {
-		logging.Error("code grant: reading the authorization code failed", "error", err)
+		logging.Error("code grant: claiming the authorization code failed", "error", err)
 		svc.tokenError(w, "temporarily_unavailable", storeUnavailableMessage)
 		return
 	}
-	if err != nil || authCode == nil {
+	if err != nil {
 		svc.tokenError(w, "invalid_grant", "Invalid authorization code")
 		return
 	}
-
-	// Delete code (one-time use)
-	svc.storage.DeleteAuthCode(r.Context(), code)
 
 	// Validate code hasn't expired
 	if time.Now().After(authCode.ExpiresAt) {
@@ -284,78 +294,78 @@ func (svc *AuthService) handleAuthCodeGrant(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// Generate tokens
+	// Generate tokens: the refresh token starts a new sign-in (family).
 	accessToken, err := svc.tokenService.GenerateAccessToken(
 		authCode.UserID, clientID, authCode.Scope, authCode.Resource)
 	if err != nil {
 		svc.tokenError(w, "server_error", "Failed to generate access token")
 		return
 	}
-
-	refreshToken, err := svc.tokenService.GenerateRefreshToken(
-		authCode.UserID, clientID, authCode.Scope, authCode.Resource)
+	refreshToken, err := svc.tokenService.storeRefreshToken(&RefreshToken{
+		ClientID: clientID, UserID: authCode.UserID, Scope: authCode.Scope, Resource: authCode.Resource,
+		FamilyID: generateSecureToken(16), AccessKey: tokenKey(accessToken.Token),
+	})
 	if err != nil {
 		svc.tokenError(w, "server_error", "Failed to generate refresh token")
 		return
 	}
 
-	// Return token response
-	resp := TokenResponse{
-		AccessToken:  accessToken.Token,
-		TokenType:    "Bearer",
-		ExpiresIn:    int(time.Until(accessToken.ExpiresAt).Seconds()),
-		RefreshToken: refreshToken.Token,
-		Scope:        accessToken.Scope,
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	json.NewEncoder(w).Encode(resp)
+	svc.writeTokens(w, accessToken, refreshToken)
 }
 
 func (svc *AuthService) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request) {
 	refreshTokenStr := r.FormValue("refresh_token")
 	clientID := r.FormValue("client_id")
 	clientSecret := r.FormValue("client_secret")
+	ctx := r.Context()
 
 	// Authenticate the client before honoring the refresh (see handleAuthCodeGrant).
-	if errCode, desc := svc.authenticateClient(r.Context(), clientID, clientSecret); errCode != "" {
+	if errCode, desc := svc.authenticateClient(ctx, clientID, clientSecret); errCode != "" {
 		svc.tokenError(w, errCode, desc)
 		return
 	}
 
-	// Get refresh token. Only a missing token is invalid_grant, which makes the client discard
-	// it; when the store cannot answer, the client keeps it and retries.
-	refreshToken, err := svc.storage.GetRefreshToken(r.Context(), refreshTokenStr)
+	// Claim the refresh token, so two concurrent refreshes cannot both rotate it. Only a
+	// missing token is invalid_grant, which makes the client discard it; when the store cannot
+	// answer, the client keeps it and retries.
+	refreshToken, _, err := svc.takeRefreshToken(ctx, refreshTokenStr)
 	if err != nil && !errors.Is(err, ErrTokenNotFound) {
-		logging.Error("refresh grant: reading the refresh token failed", "error", err)
+		logging.Error("refresh grant: claiming the refresh token failed", "error", err)
 		svc.tokenError(w, "temporarily_unavailable", storeUnavailableMessage)
 		return
 	}
-	if err != nil || refreshToken == nil {
+	if err != nil {
+		// Not a live token: perhaps one already exchanged for another, which is a replay.
+		tomb, terr := svc.storage.GetRefreshToken(ctx, tombstoneKey(refreshTokenStr))
+		if terr == nil && tomb != nil && tomb.ClientID == clientID && time.Now().Before(tomb.ExpiresAt) {
+			svc.replayed(ctx, tomb)
+			svc.tokenError(w, "invalid_grant", "Refresh token already used")
+			return
+		}
 		svc.tokenError(w, "invalid_grant", "Invalid refresh token")
 		return
 	}
 
-	// Validate token hasn't expired
+	// Validate token hasn't expired (it is already deleted: claimed and not put back).
 	if time.Now().After(refreshToken.ExpiresAt) {
-		svc.storage.DeleteRefreshToken(r.Context(), refreshTokenStr)
 		svc.tokenError(w, "invalid_grant", "Refresh token expired")
 		return
 	}
 
-	// Validate client_id matches
+	// A wrong client gets nothing and costs the rightful one nothing.
 	if refreshToken.ClientID != clientID {
+		svc.putBack(ctx, refreshToken)
 		svc.tokenError(w, "invalid_grant", "Client ID mismatch")
 		return
 	}
 
 	// The rules may have changed since the login, and Middleware would refuse the new access
 	// token anyway; invalid_grant sends the client back to /authorize, where a fresh login
-	// re-reads the user's identity.
-	user, err := svc.storage.GetUser(r.Context(), refreshToken.UserID)
+	// re-reads the user's identity. The claimed token is not put back: it is spent.
+	user, err := svc.storage.GetUser(ctx, refreshToken.UserID)
 	if err != nil && !errors.Is(err, ErrUserNotFound) {
 		logging.Error("refresh grant: reading the user failed", "error", err)
+		svc.putBack(ctx, refreshToken)
 		svc.tokenError(w, "temporarily_unavailable", storeUnavailableMessage)
 		return
 	}
@@ -385,34 +395,62 @@ func (svc *AuthService) handleRefreshTokenGrant(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	// Generate the new tokens first: if the store cannot take them (a full disk, say), the
-	// old refresh token must survive so the client can try again.
+	// Generate the new tokens; if the store cannot take them (a full disk, say), the old
+	// refresh token is put back so the client can try again.
 	accessToken, err := svc.tokenService.GenerateAccessToken(
 		refreshToken.UserID, clientID, refreshToken.Scope, refreshToken.Resource)
 	if err != nil {
 		logging.Error("refresh grant: storing the access token failed", "error", err)
+		svc.putBack(ctx, refreshToken)
 		svc.tokenError(w, "server_error", "Failed to issue tokens")
 		return
 	}
-	newRefreshToken, err := svc.tokenService.generateRefreshToken(
-		refreshToken.UserID, clientID, refreshToken.Scope, refreshToken.Resource, legacyAgeFrom)
+	family := refreshToken.FamilyID
+	if family == "" { // a token from before v0.15.0 starts its family here
+		family = generateSecureToken(16)
+	}
+	newRefreshToken, err := svc.tokenService.storeRefreshToken(&RefreshToken{
+		ClientID: clientID, UserID: refreshToken.UserID, Scope: refreshToken.Scope,
+		Resource: refreshToken.Resource, LegacyAgeFrom: legacyAgeFrom,
+		FamilyID: family, AccessKey: tokenKey(accessToken.Token), Prev: tombstoneKey(refreshTokenStr),
+	})
 	if err != nil {
 		logging.Error("refresh grant: storing the refresh token failed", "error", err)
+		svc.putBack(ctx, refreshToken)
 		svc.tokenError(w, "server_error", "Failed to issue tokens")
 		return
 	}
 
-	// Delete old refresh token (rotation)
-	svc.storage.DeleteRefreshToken(r.Context(), refreshTokenStr)
+	// Keep the old token as a tombstone, so presenting it again is recognized as a replay, and
+	// drop the family's previous tombstone: a family holds at most one. Its CreatedAt is the
+	// rotation; it expires when the old token would have.
+	tomb := *refreshToken
+	tomb.Token = tombstoneKey(refreshTokenStr)
+	tomb.FamilyID = family
+	tomb.CreatedAt = svc.now()
+	tomb.Next = tokenKey(newRefreshToken.Token)
+	tomb.Prev = ""
+	if err := svc.storage.StoreRefreshToken(ctx, &tomb); err != nil {
+		logging.Warn("refresh grant: storing the rotated token's tombstone failed; a replay of it will not be detected",
+			"family", shortID(family), "error", err)
+	}
+	if refreshToken.Prev != "" {
+		if err := svc.storage.DeleteRefreshToken(ctx, refreshToken.Prev); err != nil && !errors.Is(err, ErrTokenNotFound) {
+			logging.Warn("refresh grant: deleting an old tombstone failed", "family", shortID(family), "error", err)
+		}
+	}
+	svc.writeTokens(w, accessToken, newRefreshToken)
+}
 
+// writeTokens answers the token endpoint with an access and refresh token.
+func (svc *AuthService) writeTokens(w http.ResponseWriter, accessToken *AccessToken, refreshToken *RefreshToken) {
 	resp := TokenResponse{
 		AccessToken:  accessToken.Token,
 		TokenType:    "Bearer",
 		ExpiresIn:    int(time.Until(accessToken.ExpiresAt).Seconds()),
-		RefreshToken: newRefreshToken.Token,
+		RefreshToken: refreshToken.Token,
 		Scope:        accessToken.Scope,
 	}
-
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	json.NewEncoder(w).Encode(resp)
@@ -446,6 +484,17 @@ func (svc *AuthService) handleClientRegistration(w http.ResponseWriter, r *http.
 			svc.registrationError(w, "invalid_redirect_uri", problem)
 			return
 		}
+	}
+
+	// Rate limited once the request is known to be valid, so a client's own mistakes do not
+	// spend its budget.
+	if ok, wait := svc.registrations.allow(svc.now()); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		json.NewEncoder(w).Encode(OAuthError{Error: "temporarily_unavailable",
+			ErrorDescription: "Too many registrations; try again later"})
+		return
 	}
 
 	// Checked after the request is known to be valid, so an invalid one never costs a count or
@@ -483,6 +532,7 @@ func (svc *AuthService) handleClientRegistration(w http.ResponseWriter, r *http.
 		TokenEndpointAuthMethod: authMethod,
 		IsStatic:                false,
 		CreatedAt:               time.Now(),
+		NeverUsed:               true,
 	}
 
 	if err := svc.storage.StoreClient(r.Context(), client); err != nil {
@@ -537,12 +587,26 @@ func (svc *AuthService) checkRegisteredRedirectURI(raw string) string {
 		if u.Host == "" || u.Opaque != "" {
 			return fmt.Sprintf("redirect_uri %q has no host", raw)
 		}
+		// A code sent over plain http to another host crosses a network in the clear; native
+		// apps listening on this machine (RFC 8252 §7.3) are the exception.
+		if strings.EqualFold(u.Scheme, "http") && !isLoopbackHost(u.Hostname()) {
+			return fmt.Sprintf("redirect_uri %q uses http; only https, or http to localhost or a loopback address, is accepted", raw)
+		}
 	}
 	if len(svc.allowedRedirectHosts) > 0 && !svc.allowedRedirectHosts[strings.ToLower(u.Hostname())] {
 		return fmt.Sprintf("redirect_uri host %q is not permitted by this server's registration policy",
 			u.Hostname())
 	}
 	return ""
+}
+
+// isLoopbackHost reports whether host names this machine: "localhost" or a loopback IP.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // TokenResponse is the OAuth token endpoint response

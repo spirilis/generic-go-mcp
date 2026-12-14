@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -96,6 +97,12 @@ type AccessConfig struct {
 	// refreshing tokens, so group changes at the IdP take effect. 0 means the refresh token
 	// lifetime.
 	IdentityMaxAge time.Duration `yaml:"identityMaxAge,omitempty"`
+
+	// AllowedClients, when non-empty, are the only client IDs whose tokens are accepted: any
+	// other client is refused at /authorize and /token, and its tokens at the protected
+	// endpoints (403). For a server whose only clients are its own (a web UI, say), so a client
+	// someone else registered gets nothing even when a user approves it.
+	AllowedClients []string `yaml:"allowedClients,omitempty"`
 }
 
 // AccessRule matches users of one provider. It matches when the user matches any one of its
@@ -370,10 +377,14 @@ func (a *AuthConfig) Resolve() (*ResolvedAuth, error) {
 		}
 	}
 	res.UnknownKeys = a.UnknownKeys()
-	if res.LegacyOpen && len(res.UnknownKeys) > 0 {
-		return nil, fmt.Errorf("auth: unknown keys %s; with them ignored, the allowlist is empty and every "+
-			"GitHub account would be admitted. Fix the spelling (auth.allowlist, auth.access), or remove them",
-			strings.Join(res.UnknownKeys, ", "))
+	// A misspelt key is silently a default otherwise, and in the legacy form a default that
+	// admits every GitHub account.
+	if len(res.UnknownKeys) > 0 {
+		msg := fmt.Sprintf("auth: unknown keys %s; fix the spelling or remove them", strings.Join(res.UnknownKeys, ", "))
+		if res.LegacyOpen {
+			msg += " (with them ignored, the allowlist is empty and every GitHub account would be admitted)"
+		}
+		return nil, errors.New(msg)
 	}
 	return res, nil
 }

@@ -7,8 +7,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
+
+	"github.com/spirilis/generic-go-mcp/logging"
 )
 
 // defaultRequestStateTTL bounds how long a signed requestState blob remains valid unless
@@ -92,6 +95,13 @@ func newInputRequiredResult(reqs InputRequests) *InputRequiredResult {
 // it was issued to, an expiry, and a digest binding it to the exact tool call it was
 // issued for, so it cannot be replayed against a different call or a different caller.
 //
+// AllowedKeys ("k") names the inputResponses keys the retry may carry: the keys asked in this
+// round and, for a plain NeedInput (which re-runs from the top and needs every answer so far),
+// the keys accepted from the request that produced this round. Anything else is stripped
+// before the tool sees it, so a client cannot answer a question that was never asked, nor
+// carry a later round's answer on an earlier round's blob. A blob without "k" (signed by a
+// version before v0.15.0) allows nothing: the tool simply asks again.
+//
 // A continuation (NeedInputThen) adds the hook to resume with, the state saved for it and a
 // nonce. The nonce makes a continuation single-use: a hook usually acts (deletes, spends,
 // sends), and a replayed answer must not act twice. Blobs without a hook keep their old shape
@@ -103,6 +113,66 @@ type requestStatePayload struct {
 	Continuation string          `json:"c,omitempty"`
 	State        json.RawMessage `json:"s,omitempty"`
 	Nonce        string          `json:"n,omitempty"`
+	AllowedKeys  []string        `json:"k,omitempty"`
+}
+
+// Bounds on the inputResponses of one MRTR retry. They match what a task may hold: an ask
+// carries at most MaxInputRequests keys, and a task at most 1 MiB of its caller's data. Only a
+// misbehaving client exceeds them, so a retry over either is refused as malformed (-32602).
+const (
+	maxMRTRInputKeys  = MaxInputRequests
+	maxMRTRInputBytes = defaultTaskMaxInput
+)
+
+// minRequestStateKey is the shortest configured RequestStateKey NewServer accepts without a
+// warning: an HMAC-SHA256 key shorter than its 32-byte output weakens the signature.
+const minRequestStateKey = 32
+
+// weakRequestStateKey reports whether a configured key is shorter than minRequestStateKey. An
+// empty key is not weak: NewServer generates a random 32-byte one.
+func weakRequestStateKey(key []byte) bool {
+	return len(key) > 0 && len(key) < minRequestStateKey
+}
+
+// allowedInputKeys is the sorted "k" of a requestState about to be signed for ir: the keys ir
+// asks, plus, for a plain NeedInput, the keys of accepted, the answers the producing request's
+// tool was given.
+func allowedInputKeys(ir *InputRequiredResult, accepted InputResponses) []string {
+	set := make(map[string]struct{}, len(ir.InputRequests)+len(accepted))
+	for k := range ir.InputRequests {
+		set[k] = struct{}{}
+	}
+	if ir.Continuation == "" {
+		for k := range accepted {
+			set[k] = struct{}{}
+		}
+	}
+	keys := make([]string, 0, len(set))
+	for k := range set {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// filterInputResponses returns the answers of responses whose keys the verified payload
+// allows, in a new map. With no payload (no requestState) there is nothing to filter: the
+// caller has already refused answers without one.
+func filterInputResponses(p *requestStatePayload, responses InputResponses, tool string) InputResponses {
+	if p == nil || len(responses) == 0 {
+		return responses
+	}
+	out := make(InputResponses, len(responses))
+	for _, k := range p.AllowedKeys {
+		if v, ok := responses[k]; ok {
+			out[k] = v
+		}
+	}
+	if dropped := len(responses) - len(out); dropped > 0 {
+		// Keys only, and only a count of them: answers are the user's data.
+		logging.Debug("MRTR retry carried answers to questions not asked; dropped", "tool", tool, "dropped", dropped)
+	}
+	return out
 }
 
 func digestMethodArgs(name string, arguments json.RawMessage) string {
@@ -116,11 +186,13 @@ func digestMethodArgs(name string, arguments json.RawMessage) string {
 // signRequestState signs an opaque requestState blob for a call to tool name with
 // arguments, bound to principal and expiring after the server's requestState TTL. A non-empty
 // continuation (with its state) is carried inside the signed payload with a fresh nonce.
-func (s *Server) signRequestState(principal, name string, arguments json.RawMessage, continuation string, state json.RawMessage) string {
+// allowed is the payload's "k": the inputResponses keys the retry may carry.
+func (s *Server) signRequestState(principal, name string, arguments json.RawMessage, continuation string, state json.RawMessage, allowed []string) string {
 	payload := requestStatePayload{
-		Principal: principal,
-		Expiry:    time.Now().Add(s.requestStateTTL()).Unix(),
-		Digest:    digestMethodArgs(name, arguments),
+		Principal:   principal,
+		Expiry:      time.Now().Add(s.requestStateTTL()).Unix(),
+		Digest:      digestMethodArgs(name, arguments),
+		AllowedKeys: allowed,
 	}
 	if continuation != "" {
 		payload.Continuation = continuation

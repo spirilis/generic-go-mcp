@@ -1,12 +1,15 @@
 package auth
 
 import (
+	"context"
 	"errors"
 	"html/template"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/spirilis/generic-go-mcp/logging"
 )
 
 // ConsentTTL bounds how long a consent screen stays answerable.
@@ -190,6 +193,8 @@ func (svc *AuthService) completeAuthorization(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	svc.markClientUsed(r.Context(), authReq.ClientID)
+
 	q := redirectURL.Query()
 	q.Set("code", authCode.Code)
 	if authReq.State != "" {
@@ -324,3 +329,16 @@ var consentTemplate = template.Must(template.New("consent").Parse(`<!DOCTYPE htm
 </body>
 </html>
 `))
+
+// markClientUsed clears NeverUsed on a client that has just been issued a code, so the eviction
+// at the registration cap leaves it alone. Best effort: a failure only leaves it evictable.
+func (svc *AuthService) markClientUsed(ctx context.Context, clientID string) {
+	c, err := svc.storage.GetClient(ctx, clientID)
+	if err != nil || c == nil || !c.NeverUsed {
+		return
+	}
+	c.NeverUsed = false
+	if err := svc.storage.StoreClient(ctx, c); err != nil {
+		logging.Warn("recording a client's first use failed", "client_id", clientID, "error", err)
+	}
+}

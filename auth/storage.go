@@ -661,3 +661,36 @@ func (s *BoltStorage) HasConsent(ctx context.Context, userID, clientID string) (
 	})
 	return granted, err
 }
+
+var _ TokenTaker = (*BoltStorage)(nil)
+
+// boltTake reads and deletes the record for key in one transaction.
+func boltTake[T any](s *BoltStorage, bucket, key string) (*T, error) {
+	var rec *T
+	err := s.update(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte(bucket))
+		data := b.Get([]byte(key))
+		if data == nil {
+			return ErrTokenNotFound
+		}
+		rec = new(T)
+		if err := json.Unmarshal(data, rec); err != nil {
+			return err
+		}
+		return b.Delete([]byte(key))
+	})
+	if err != nil {
+		return nil, err
+	}
+	return rec, nil
+}
+
+// TakeAuthCode implements TokenTaker.
+func (s *BoltStorage) TakeAuthCode(ctx context.Context, code string) (*AuthorizationCode, error) {
+	return boltTake[AuthorizationCode](s, BucketAuthCodes, code)
+}
+
+// TakeRefreshToken implements TokenTaker.
+func (s *BoltStorage) TakeRefreshToken(ctx context.Context, token string) (*RefreshToken, error) {
+	return boltTake[RefreshToken](s, BucketRefreshTokens, token)
+}

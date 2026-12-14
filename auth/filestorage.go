@@ -45,6 +45,7 @@ type FileStorage struct {
 var (
 	_ Sweeper      = (*FileStorage)(nil)
 	_ UserIterator = (*FileStorage)(nil)
+	_ TokenTaker   = (*FileStorage)(nil)
 )
 
 const (
@@ -556,4 +557,45 @@ func (s *FileStorage) Sweep(ctx context.Context, now time.Time, unusedClientAge 
 		}
 	}
 	return removed, nil
+}
+
+// take claims the record for key and decodes it into v: the file is renamed away first, so of
+// several replicas taking one record exactly one succeeds and the rest get notFound.
+func (s *FileStorage) take(kind, key string, v any, notFound error) error {
+	path := s.path(kind, key)
+	// Renamed straight to a fresh random name: a miss (any bogus token) touches nothing.
+	claim := filepath.Join(filepath.Dir(path), ".claim-"+generateSecureToken(12))
+	if err := os.Rename(path, claim); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return notFound
+		}
+		return err
+	}
+	defer os.Remove(claim)
+	data, err := readFile(claim)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(data, v); err != nil {
+		return fmt.Errorf("file auth store: %s record: %w", kind, err)
+	}
+	return nil
+}
+
+// TakeAuthCode implements TokenTaker.
+func (s *FileStorage) TakeAuthCode(ctx context.Context, code string) (*AuthorizationCode, error) {
+	var rec AuthorizationCode
+	if err := s.take(BucketAuthCodes, code, &rec, ErrTokenNotFound); err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+// TakeRefreshToken implements TokenTaker.
+func (s *FileStorage) TakeRefreshToken(ctx context.Context, token string) (*RefreshToken, error) {
+	var rec RefreshToken
+	if err := s.take(BucketRefreshTokens, token, &rec, ErrTokenNotFound); err != nil {
+		return nil, err
+	}
+	return &rec, nil
 }

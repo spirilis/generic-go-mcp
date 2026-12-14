@@ -65,6 +65,14 @@ func (svc *AuthService) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
+		// A token issued to a client this server does not accept (allowedClients).
+		if !svc.clientAllowed(accessToken.ClientID) {
+			logging.Debug("Auth failed: the token's client is not allowed", "client_id", accessToken.ClientID,
+				"remote_addr", r.RemoteAddr)
+			svc.forbidden(w, "Tokens issued to this client are not accepted")
+			return
+		}
+
 		// Get user
 		user, err := svc.storage.GetUser(r.Context(), accessToken.UserID)
 		if err != nil && !errors.Is(err, ErrUserNotFound) {
@@ -98,6 +106,8 @@ func (svc *AuthService) Middleware(next http.Handler) http.Handler {
 			svc.forbidden(w, "User is not authorized")
 			return
 		}
+
+		principal.ClientID = accessToken.ClientID
 
 		logging.Debug("Auth successful",
 			"user_id", user.ID,

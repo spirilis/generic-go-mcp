@@ -209,7 +209,7 @@ func TestApprovedConsentIssuesCodeAndIsRemembered(t *testing.T) {
 	if loc.Query().Get("state") != "client-state" {
 		t.Errorf("state = %q, want the client's state echoed", loc.Query().Get("state"))
 	}
-	code, err := svc.storage.GetAuthCode(context.Background(), loc.Query().Get("code"))
+	code, err := svc.storage.GetAuthCode(context.Background(), tokenKey(loc.Query().Get("code")))
 	if err != nil || code.UserID != user.ID || code.ClientID != clientID {
 		t.Fatalf("issued code not stored for this user and client: %+v, %v", code, err)
 	}

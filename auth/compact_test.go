@@ -79,7 +79,7 @@ func TestCompactStoreShrinksFileAndKeepsLiveData(t *testing.T) {
 	if c, err := s.GetClient(ctx, client.ClientID); err != nil || c == nil {
 		t.Fatalf("client lost: %v %v", c, err)
 	}
-	if got, err := s.GetRefreshToken(ctx, rt.Token); err != nil || got == nil || got.UserID != "user-1" {
+	if got, err := s.GetRefreshToken(ctx, tokenKey(rt.Token)); err != nil || got == nil || got.UserID != "user-1" {
 		t.Fatalf("refresh token lost: %+v %v", got, err)
 	}
 	if err := s.StoreConsent(ctx, "user-1", client.ClientID); err != nil {

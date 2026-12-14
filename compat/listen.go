@@ -39,11 +39,12 @@ func (w *legacyNotificationWriter) WriteNotification(method string, params inter
 }
 
 func (w *legacyNotificationWriter) WriteMessage(data []byte) error {
-	// mcp.Server's subscriptions/listen handler never calls this on the "abrupt
-	// disconnect" path a context cancellation always takes (see the simplification
-	// documented on mcp/subscriptions.go's handleSubscriptionsListen) — implement it
-	// rather than silently swallow a final response if that ever changes.
-	return w.out.WriteMessage(data)
+	// The only message the inner listen writes is its closing response, sent when the server
+	// closes the listen itself (to make room under its listen caps). It answers the synthetic
+	// request id this overlay made up, which the legacy client never sent: forwarded, it would
+	// read as a result for the client's own request with that id. A legacy stream has no
+	// response to send, so it is dropped; the stream simply ends and the client reopens it.
+	return nil
 }
 
 // stripSubscriptionMeta removes the io.modelcontextprotocol/subscriptionId tag the inner

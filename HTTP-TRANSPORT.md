@@ -124,7 +124,9 @@ notifications before its final result:
 * A tool call that reports `notifications/progress` while it runs.
 * `subscriptions/listen`, which never sends a single result at all — its response stream stays open
   and delivers `notifications/tools/list_changed`, `notifications/resources/list_changed`, and
-  `notifications/resources/updated` (whichever the request opted into) until the client disconnects.
+  `notifications/resources/updated` (whichever the request opted into) until the client disconnects,
+  or until the server closes it to stay within its caps (at most 256 URIs per listen, 16 listens
+  per principal, 1024 in all; the oldest is closed with a `resultType: "complete"` result).
 
 The two `list_changed` notifications are emitted automatically whenever a registry is mutated at
 runtime. `notifications/resources/updated` — opted into by naming URIs in the request's
@@ -157,7 +159,9 @@ allowed):
 * Set `allowed_origins: ["https://your-app.example.com"]` to allow specific origins, or `["*"]` to
   allow any (e.g. behind a trusted reverse proxy that already restricts access).
 
-A disallowed `Origin` gets `403 Forbidden`.
+A disallowed `Origin` gets `403 Forbidden`. The check, the CORS headers and the answer to an
+`OPTIONS` preflight run before the auth middleware (since v0.15.0), so a browser's preflight
+succeeds without a token and a foreign `Origin` is refused even with a valid one.
 
 ## Error Handling
 

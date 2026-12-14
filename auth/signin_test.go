@@ -153,7 +153,7 @@ func TestUserRecordsKeyedByProviderIdentity(t *testing.T) {
 		rec := httptest.NewRecorder()
 		svc.handleCallback(rec, httptest.NewRequest(http.MethodGet, "/callback?code=gh-code&state="+id, nil))
 		loc, _ := url.Parse(rec.Header().Get("Location"))
-		code, err := svc.storage.GetAuthCode(context.Background(), loc.Query().Get("code"))
+		code, err := svc.storage.GetAuthCode(context.Background(), tokenKey(loc.Query().Get("code")))
 		if err != nil {
 			t.Fatalf("%s login: %d %s %s", provider, rec.Code, rec.Header().Get("Location"), rec.Body)
 		}
@@ -499,7 +499,7 @@ func TestRefreshIdentityAge(t *testing.T) {
 			if err := svc.storage.StoreUser(context.Background(), u); err != nil {
 				t.Fatal(err)
 			}
-			rt, err := svc.tokenService.generateRefreshToken("u", client.ClientID, "", "", tt.legacyAgeFrom)
+			rt, err := svc.tokenService.storeRefreshToken(&RefreshToken{UserID: "u", ClientID: client.ClientID, LegacyAgeFrom: tt.legacyAgeFrom})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -515,7 +515,7 @@ func TestRefreshIdentityAge(t *testing.T) {
 			// first refresh), and none once a login has been recorded.
 			var resp TokenResponse
 			_ = json.Unmarshal(rec.Body.Bytes(), &resp)
-			next, err := svc.storage.GetRefreshToken(context.Background(), resp.RefreshToken)
+			next, err := svc.storage.GetRefreshToken(context.Background(), tokenKey(resp.RefreshToken))
 			if err != nil {
 				t.Fatal(err)
 			}

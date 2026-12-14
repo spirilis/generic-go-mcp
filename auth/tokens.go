@@ -3,7 +3,10 @@ package auth
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"errors"
+	"strings"
 	"time"
 )
 
@@ -19,6 +22,58 @@ const (
 	AuthCodeTTL     = 10 * time.Minute
 )
 
+// tokenKeyPrefix marks a storage key that is a hash of a code or token rather than the value
+// itself. A value this server issues is base64url and so never contains ':'.
+const tokenKeyPrefix = "sha256:"
+
+// tokenKey is the key a code, access token or refresh token is stored under, and the value of
+// the record's Code or Token field: a hash, so a copy of the store (a backup, a volume
+// snapshot) holds no working credential. Stores see it as an opaque string.
+func tokenKey(t string) string {
+	sum := sha256.Sum256([]byte(t))
+	return tokenKeyPrefix + base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+// plaintextLookupAllowed reports whether a presented value may also be looked up under its own
+// value, as codes and tokens were stored before v0.15.0. Never for a value with ':' in it: a
+// storage key (tokenKey) copied out of the store must not work as a credential.
+//
+// TODO(v0.16.0): remove. A plaintext record outlives the upgrade by at most RefreshTokenTTL
+// (30 days), so every release after 2027-01-31 can drop the fallback.
+func plaintextLookupAllowed(t string) bool {
+	return t != "" && !strings.Contains(t, ":")
+}
+
+// lookupByToken finds the record for a presented code or token, under its hash and then, for a
+// record from before v0.15.0, under the value itself. It returns the record, the key it was
+// found under, and ErrTokenNotFound when there is none; any other error is the store's own.
+func lookupByToken[T any](ctx context.Context, presented string, get func(context.Context, string) (*T, error)) (*T, string, error) {
+	key := tokenKey(presented)
+	rec, err := get(ctx, key)
+	if errors.Is(err, ErrTokenNotFound) && plaintextLookupAllowed(presented) {
+		key = presented
+		rec, err = get(ctx, key)
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	if rec == nil {
+		return nil, "", ErrTokenNotFound
+	}
+	return rec, key, nil
+}
+
+// TokenTaker is implemented by stores that can claim a code or refresh token atomically: the
+// record is read and deleted as one step, so of two concurrent callers exactly one gets it and
+// the other gets ErrTokenNotFound. The token endpoint uses it to redeem a code, and to rotate a
+// refresh token, exactly once even when several replicas share the store. A store without it
+// gets a read followed by a delete, where two concurrent redemptions can both succeed.
+// auth/storagetest checks a store that implements it.
+type TokenTaker interface {
+	TakeAuthCode(ctx context.Context, code string) (*AuthorizationCode, error)
+	TakeRefreshToken(ctx context.Context, token string) (*RefreshToken, error)
+}
+
 // TokenService handles token generation and validation
 type TokenService struct {
 	issuer  string
@@ -33,63 +88,63 @@ func NewTokenService(issuer string, storage Storage) *TokenService {
 	}
 }
 
-// GenerateAccessToken creates a new access token
+// GenerateAccessToken creates a new access token. The record is stored under the token's hash;
+// the one returned carries the token itself, for the response.
 func (ts *TokenService) GenerateAccessToken(userID, clientID, scope, resource string) (*AccessToken, error) {
 	token := generateSecureToken(AccessTokenLength)
-
+	now := time.Now()
 	accessToken := &AccessToken{
-		Token:     token,
+		Token:     tokenKey(token),
 		TokenType: "Bearer",
 		ClientID:  clientID,
 		UserID:    userID,
 		Scope:     scope,
 		Resource:  resource,
-		ExpiresAt: time.Now().Add(AccessTokenTTL),
-		CreatedAt: time.Now(),
+		ExpiresAt: now.Add(AccessTokenTTL),
+		CreatedAt: now,
 	}
-
 	if err := ts.storage.StoreAccessToken(context.Background(), accessToken); err != nil {
 		return nil, err
 	}
-
-	return accessToken, nil
+	issued := *accessToken
+	issued.Token = token
+	return &issued, nil
 }
 
-// GenerateRefreshToken creates a new refresh token
+// GenerateRefreshToken creates a new refresh token, the first of a new sign-in. The record is
+// stored under the token's hash; the one returned carries the token itself.
 func (ts *TokenService) GenerateRefreshToken(userID, clientID, scope, resource string) (*RefreshToken, error) {
-	return ts.generateRefreshToken(userID, clientID, scope, resource, time.Time{})
+	return ts.storeRefreshToken(&RefreshToken{
+		ClientID: clientID, UserID: userID, Scope: scope, Resource: resource,
+		FamilyID: generateSecureToken(16),
+	})
 }
 
-// generateRefreshToken is GenerateRefreshToken carrying a refresh chain's LegacyAgeFrom.
-func (ts *TokenService) generateRefreshToken(userID, clientID, scope, resource string, legacyAgeFrom time.Time) (*RefreshToken, error) {
+// storeRefreshToken gives rt a fresh token value and lifetime, stores it under the value's hash
+// and returns a copy carrying the value. The caller sets the rest: owner, scope, family, chain.
+func (ts *TokenService) storeRefreshToken(rt *RefreshToken) (*RefreshToken, error) {
 	token := generateSecureToken(RefreshTokenLength)
-
-	refreshToken := &RefreshToken{
-		Token:         token,
-		ClientID:      clientID,
-		UserID:        userID,
-		Scope:         scope,
-		Resource:      resource,
-		ExpiresAt:     time.Now().Add(RefreshTokenTTL),
-		CreatedAt:     time.Now(),
-		LegacyAgeFrom: legacyAgeFrom,
-	}
-
-	if err := ts.storage.StoreRefreshToken(context.Background(), refreshToken); err != nil {
+	now := time.Now()
+	rt.Token = tokenKey(token)
+	rt.CreatedAt = now
+	rt.ExpiresAt = now.Add(RefreshTokenTTL)
+	if err := ts.storage.StoreRefreshToken(context.Background(), rt); err != nil {
 		return nil, err
 	}
-
-	return refreshToken, nil
+	issued := *rt
+	issued.Token = token
+	return &issued, nil
 }
 
-// GenerateAuthorizationCode creates a new authorization code
+// GenerateAuthorizationCode creates a new authorization code. The record is stored under the
+// code's hash; the one returned carries the code itself, for the redirect.
 func (ts *TokenService) GenerateAuthorizationCode(
 	clientID, redirectURI, scope, codeChallenge, codeChallengeMethod, resource, userID string,
 ) (*AuthorizationCode, error) {
 	code := generateSecureToken(AuthCodeLength)
-
+	now := time.Now()
 	authCode := &AuthorizationCode{
-		Code:                code,
+		Code:                tokenKey(code),
 		ClientID:            clientID,
 		RedirectURI:         redirectURI,
 		Scope:               scope,
@@ -97,35 +152,32 @@ func (ts *TokenService) GenerateAuthorizationCode(
 		CodeChallengeMethod: codeChallengeMethod,
 		Resource:            resource,
 		UserID:              userID,
-		ExpiresAt:           time.Now().Add(AuthCodeTTL),
-		CreatedAt:           time.Now(),
+		ExpiresAt:           now.Add(AuthCodeTTL),
+		CreatedAt:           now,
 	}
-
 	if err := ts.storage.StoreAuthCode(context.Background(), authCode); err != nil {
 		return nil, err
 	}
-
-	return authCode, nil
+	issued := *authCode
+	issued.Code = code
+	return &issued, nil
 }
 
 // ValidateAccessToken checks if an access token is valid. It returns ErrTokenNotFound for a
 // token the store does not have and ErrTokenExpired for one past its expiry; any other error is
 // the store's own, returned as is, meaning the store could not answer (check with errors.Is).
+// The record returned carries the presented token in Token, not its storage key.
 func (ts *TokenService) ValidateAccessToken(token string) (*AccessToken, error) {
-	accessToken, err := ts.storage.GetAccessToken(context.Background(), token)
+	accessToken, _, err := lookupByToken(context.Background(), token, ts.storage.GetAccessToken)
 	if err != nil {
 		return nil, err
 	}
-
-	if accessToken == nil {
-		return nil, ErrTokenNotFound
-	}
-
 	if time.Now().After(accessToken.ExpiresAt) {
 		return nil, ErrTokenExpired
 	}
-
-	return accessToken, nil
+	found := *accessToken
+	found.Token = token
+	return &found, nil
 }
 
 // generateSecureToken generates a cryptographically secure random token

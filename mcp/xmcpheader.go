@@ -3,6 +3,8 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"math/big"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -120,10 +122,74 @@ func lookupArgPath(args map[string]json.RawMessage, path []string) (json.RawMess
 	return lookupArgPath(nested, path[1:])
 }
 
+// caseVariantOnPath reports the first object along path (in args and the objects beneath it)
+// holding a key that differs from the path's segment only in letter case. encoding/json binds
+// keys to struct fields without regard to case, the last one winning, while the header check
+// looks the segment up exactly: {"region":"a","Region":"b"} would be checked as "a" and run as
+// "b", and a lone {"Region":"b"} would run unchecked. Only bound paths are inspected.
+func caseVariantOnPath(args map[string]json.RawMessage, path []string) (string, bool) {
+	for i, seg := range path {
+		for k := range args {
+			if k != seg && strings.EqualFold(k, seg) {
+				return strings.Join(append(append([]string{}, path[:i]...), k), "."), true
+			}
+		}
+		if i == len(path)-1 {
+			break
+		}
+		raw, ok := args[seg]
+		if !ok {
+			break
+		}
+		var nested map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &nested); err != nil {
+			break
+		}
+		args = nested
+	}
+	return "", false
+}
+
+// headerIntegerRE is the decimal form the spec has a client send for an integer ("42", "-7"):
+// no sign on zero, no leading zeros, no plus, fraction or exponent.
+var headerIntegerRE = regexp.MustCompile(`^(0|-?[1-9][0-9]{0,15})$`)
+
+// maxSafeInteger is the spec's bound on an x-mcp-header integer: 2^53-1, JavaScript's safe range.
+var maxSafeInteger = big.NewInt(1<<53 - 1)
+
+// integerMatchesHeader compares a JSON number from the body with an integer header value. The
+// header must be the canonical decimal text; the body is compared by exact value, so 42.0 and
+// 4.2e1 in the body equal a header of 42 (the spec asks servers to compare integers
+// numerically) but nothing passes through float64, where 2^53+1 equals 2^53. A body value that
+// is not an integer, or lies outside the spec's safe range, matches nothing.
+func integerMatchesHeader(body, header string) bool {
+	if !headerIntegerRE.MatchString(header) {
+		return false
+	}
+	// The body is the caller's: bound the work big.Rat may do on it.
+	if len(body) > 64 {
+		return false
+	}
+	if i := strings.IndexAny(body, "eE"); i >= 0 {
+		exp, err := strconv.Atoi(body[i+1:])
+		if err != nil || exp > 64 || exp < -64 {
+			return false
+		}
+	}
+	r, ok := new(big.Rat).SetString(body)
+	if !ok || !r.IsInt() {
+		return false
+	}
+	n := r.Num()
+	if new(big.Int).Abs(n).Cmp(maxSafeInteger) > 0 {
+		return false
+	}
+	return n.String() == header
+}
+
 // argValueMatchesHeader compares an argument's raw JSON value against a decoded header
 // value, per the type-conversion rules in the spec (string as-is, integer as decimal,
-// boolean as lowercase true/false) — comparing integers numerically rather than as
-// strings, so "42" and "42.0" are treated as equal.
+// boolean as lowercase true/false). Numbers follow integerMatchesHeader.
 func argValueMatchesHeader(argVal json.RawMessage, headerVal string) bool {
 	var s string
 	if err := json.Unmarshal(argVal, &s); err == nil {
@@ -135,15 +201,7 @@ func argValueMatchesHeader(argVal json.RawMessage, headerVal string) bool {
 	}
 	var n json.Number
 	if err := json.Unmarshal(argVal, &n); err == nil {
-		hv, err := strconv.ParseFloat(headerVal, 64)
-		if err != nil {
-			return false
-		}
-		nv, err := n.Float64()
-		if err != nil {
-			return false
-		}
-		return hv == nv
+		return integerMatchesHeader(string(n), headerVal)
 	}
 	return false
 }
@@ -172,6 +230,11 @@ func validateToolHeaders(ctx context.Context, tool Tool, arguments json.RawMessa
 	}
 
 	for _, b := range bindings {
+		if key, found := caseVariantOnPath(args, b.path); found {
+			// Malformed arguments rather than a header mismatch: the body names the bound
+			// property in a spelling the schema does not have.
+			return invalidParamsErr("argument %q differs only in letter case from %q, which is mirrored into header %s", key, strings.Join(b.path, "."), b.header)
+		}
 		headerVal, headerPresent := headers.Get(b.header)
 		argVal, argPresent := lookupArgPath(args, b.path)
 

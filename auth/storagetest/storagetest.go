@@ -9,8 +9,8 @@
 //
 // The suite stores times truncated to the microsecond and compares them with time.Equal, so a
 // store may return them in another location but must keep microseconds. It treats a nil and an
-// empty slice as equal. The Sweep and ForEachUser subtests run only when the store implements
-// auth.Sweeper and auth.UserIterator.
+// empty slice as equal. The Sweep, ForEachUser and TokenTaker subtests run only when the store
+// implements auth.Sweeper, auth.UserIterator and auth.TokenTaker.
 //
 // Records are stored in isolation: tokens, codes, sessions and consents name clients and users
 // that were never stored, as package auth may (a token outlives its deleted client until the
@@ -50,6 +50,7 @@ func Run(t *testing.T, newStore func(t *testing.T) auth.Storage) {
 		{"PendingConsent", testPendingConsent},
 		{"Sweep", testSweep},
 		{"ForEachUser", testForEachUser},
+		{"TokenTaker", testTokenTaker},
 		{"Concurrency", testConcurrency},
 	}
 	for _, tt := range tests {
@@ -186,7 +187,8 @@ func testRefreshTokens(t *testing.T, s auth.Storage) {
 		expires:  true,
 		make: func(key, v string, exp time.Time) *auth.RefreshToken {
 			return &auth.RefreshToken{Token: key, ClientID: "client-" + v, UserID: "user-" + v, Scope: "mcp " + v,
-				Resource: "https://mcp/" + v, ExpiresAt: exp, CreatedAt: now(), LegacyAgeFrom: legacy}
+				Resource: "https://mcp/" + v, ExpiresAt: exp, CreatedAt: now(), LegacyAgeFrom: legacy,
+				FamilyID: "family-" + v, AccessKey: "access-" + v, Prev: "prev-" + v, Next: "next-" + v}
 		},
 		store: s.StoreRefreshToken, get: s.GetRefreshToken, del: s.DeleteRefreshToken,
 	}.run(t)
@@ -608,6 +610,77 @@ func testSweep(t *testing.T, s auth.Storage) {
 	wantSentinel(t, "TakePendingConsent of a swept record", err, auth.ErrConsentNotFound)
 	if pc, err := s.TakePendingConsent(ctx, "pc-live", "h"); pc == nil {
 		t.Errorf("the live pending consent was removed (%v)", err)
+	}
+}
+
+// testTokenTaker checks that a take returns the record and removes it, that a missing key is
+// ErrTokenNotFound, and that of concurrent takes of one record exactly one succeeds.
+func testTokenTaker(t *testing.T, s auth.Storage) {
+	taker, ok := s.(auth.TokenTaker)
+	if !ok {
+		t.Skip("the store does not implement auth.TokenTaker")
+	}
+	ctx := context.Background()
+	exp := now().Add(time.Hour)
+
+	code := &auth.AuthorizationCode{Code: "code-1", ClientID: "client-1", UserID: "user-1", ExpiresAt: exp, CreatedAt: now()}
+	if err := s.StoreAuthCode(ctx, code); err != nil {
+		t.Fatal(err)
+	}
+	got, err := taker.TakeAuthCode(ctx, "code-1")
+	if err != nil {
+		t.Fatalf("TakeAuthCode: %v", err)
+	}
+	if d := diff(code, got); d != "" {
+		t.Errorf("TakeAuthCode returned %s", d)
+	}
+	_, err = s.GetAuthCode(ctx, "code-1")
+	wantSentinel(t, "GetAuthCode after a take", err, auth.ErrTokenNotFound)
+	_, err = taker.TakeAuthCode(ctx, "code-1")
+	wantSentinel(t, "a second TakeAuthCode", err, auth.ErrTokenNotFound)
+
+	rt := &auth.RefreshToken{Token: "rt-1", ClientID: "client-1", UserID: "user-1", FamilyID: "f", ExpiresAt: exp, CreatedAt: now()}
+	if err := s.StoreRefreshToken(ctx, rt); err != nil {
+		t.Fatal(err)
+	}
+	gotRT, err := taker.TakeRefreshToken(ctx, "rt-1")
+	if err != nil {
+		t.Fatalf("TakeRefreshToken: %v", err)
+	}
+	if d := diff(rt, gotRT); d != "" {
+		t.Errorf("TakeRefreshToken returned %s", d)
+	}
+	_, err = s.GetRefreshToken(ctx, "rt-1")
+	wantSentinel(t, "GetRefreshToken after a take", err, auth.ErrTokenNotFound)
+
+	// Concurrent takes of one token: exactly one wins, the rest find nothing.
+	for round := 0; round < 5; round++ {
+		key := fmt.Sprintf("race-%d", round)
+		if err := s.StoreRefreshToken(ctx, &auth.RefreshToken{Token: key, ExpiresAt: exp, CreatedAt: now()}); err != nil {
+			t.Fatal(err)
+		}
+		var mu sync.Mutex
+		wins := 0
+		var wg sync.WaitGroup
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				r, err := taker.TakeRefreshToken(ctx, key)
+				switch {
+				case err == nil && r != nil:
+					mu.Lock()
+					wins++
+					mu.Unlock()
+				case !errors.Is(err, auth.ErrTokenNotFound):
+					t.Errorf("a losing TakeRefreshToken: %v, want ErrTokenNotFound", err)
+				}
+			}()
+		}
+		wg.Wait()
+		if wins != 1 {
+			t.Errorf("round %d: %d concurrent takes of one token succeeded, want 1", round, wins)
+		}
 	}
 }
 

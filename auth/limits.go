@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -34,6 +35,14 @@ const (
 	// pressureSweepEvery bounds how often /register at the cap may run that sweep, which reads
 	// the whole store.
 	pressureSweepEvery = time.Minute
+
+	// /register is rate limited overall, as a token bucket: registerBurst at once, then
+	// registerPerMin a minute. Real clients register once per connector. At this rate, at most
+	// registerBurst + registerPerMin*15 (1020) registrations can be new within pressureClientAge,
+	// so never-used ones cannot fill maxDynamicClients. There is no per-address limit: behind a
+	// reverse proxy every request has the proxy's address.
+	registerBurst  = 120
+	registerPerMin = 60
 )
 
 // registrationProblem returns why a registration request is too large, or "".
@@ -94,12 +103,10 @@ type pressureSweep struct {
 
 // relieveClientPressure runs, at most once every pressureSweepEvery, a sweep that drops
 // self-registered clients unused for pressureClientAge instead of unusedClientMaxAge. It reports
-// whether it ran. A store without Sweeper cannot make room.
+// whether it ran. It also evicts never-used registrations (evictNeverUsedClients), which works
+// for a store without Sweeper too.
 func (svc *AuthService) relieveClientPressure(ctx context.Context) bool {
 	sw, ok := svc.storage.(Sweeper)
-	if !ok {
-		return false
-	}
 	svc.pressure.mu.Lock()
 	defer svc.pressure.mu.Unlock()
 	now := time.Now()
@@ -107,14 +114,76 @@ func (svc *AuthService) relieveClientPressure(ctx context.Context) bool {
 		return false
 	}
 	svc.pressure.last = now
-	n, err := sw.Sweep(ctx, now, pressureClientAge)
-	if err != nil {
-		logging.Warn("sweep at the client registration cap failed", "error", err)
-		return false
+	n := 0
+	if ok {
+		swept, err := sw.Sweep(ctx, now, pressureClientAge)
+		if err != nil {
+			logging.Warn("sweep at the client registration cap failed", "error", err)
+		}
+		n += swept
 	}
+	n += svc.evictNeverUsedClients(ctx, now)
 	logging.Warn("client registration cap reached: removed registrations unused for a quarter hour",
 		"removed", n, "cap", maxDynamicClients)
 	return true
+}
+
+// evictNeverUsedClients deletes the NeverUsed clients created more than pressureClientAge
+// before now, and returns how many. Unlike the Sweeper, it ignores pending authorizations that
+// name them: anyone can create those, so they must not keep a client alive at the cap. A user
+// mid sign-in with such a client gets "unknown client" and its client registers again.
+func (svc *AuthService) evictNeverUsedClients(ctx context.Context, now time.Time) int {
+	clients, err := svc.storage.ListClients(ctx)
+	if err != nil {
+		logging.Warn("evicting never-used clients: listing clients failed", "error", err)
+		return 0
+	}
+	n := 0
+	for _, c := range clients {
+		if c.IsStatic || !c.NeverUsed || now.Sub(c.CreatedAt) < pressureClientAge {
+			continue
+		}
+		if err := svc.storage.DeleteClient(ctx, c.ClientID); err != nil && !errors.Is(err, ErrClientNotFound) {
+			logging.Warn("evicting a never-used client failed", "error", err)
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+// tokenBucket is one rate limit: burst tokens, refilled at perMin a minute.
+type tokenBucket struct {
+	tokens float64
+	last   time.Time
+}
+
+// take spends a token if there is one; otherwise it reports how long until there is.
+func (b *tokenBucket) take(now time.Time, burst, perMin float64) (bool, time.Duration) {
+	if b.last.IsZero() {
+		b.tokens = burst
+	} else if now.After(b.last) {
+		b.tokens = min(burst, b.tokens+now.Sub(b.last).Minutes()*perMin)
+	}
+	b.last = now
+	if b.tokens >= 1 {
+		b.tokens--
+		return true, 0
+	}
+	return false, time.Duration((1 - b.tokens) / perMin * float64(time.Minute))
+}
+
+// registrationLimiter limits /register overall.
+type registrationLimiter struct {
+	mu     sync.Mutex
+	bucket tokenBucket
+}
+
+// allow spends a registration, or reports how long to wait.
+func (l *registrationLimiter) allow(now time.Time) (bool, time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.bucket.take(now, registerBurst, registerPerMin)
 }
 
 // startSweeper removes expired records now and then every sweepInterval, until stop is closed.
