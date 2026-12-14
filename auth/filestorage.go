@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -181,7 +182,7 @@ func (s *FileStorage) each(ctx context.Context, kind string, reap bool, fn func(
 		}
 		path := filepath.Join(dir, e.Name())
 		if !strings.HasSuffix(e.Name(), fileRecordExt) {
-			if info, err := e.Info(); reap && err == nil && info.Mode().IsRegular() && time.Since(info.ModTime()) > fileStaleTemp {
+			if info, err := e.Info(); reap && err == nil && info.Mode().IsRegular() && isStaleTemp(e.Name(), info.ModTime(), time.Now()) {
 				os.Remove(path)
 			}
 			continue
@@ -442,7 +443,7 @@ func (s *FileStorage) TakePendingConsent(ctx context.Context, id, bindingHash st
 	}
 
 	path := s.path(BucketPendingConsents, id)
-	claim, err := os.CreateTemp(filepath.Dir(path), ".claim-*")
+	claim, err := os.CreateTemp(filepath.Dir(path), fmt.Sprintf(".claim-%d-*", time.Now().Unix()))
 	if err != nil {
 		return nil, err
 	}
@@ -458,11 +459,17 @@ func (s *FileStorage) TakePendingConsent(ctx context.Context, id, bindingHash st
 	// What was claimed is what counts: the record may have been stored again since it was read.
 	data, err := readFile(claim.Name())
 	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			_ = os.Link(claim.Name(), path)
+		}
 		return nil, err
 	}
 	var claimed PendingConsent
 	if err := json.Unmarshal(data, &claimed); err != nil {
 		return nil, fmt.Errorf("file auth store: %s record: %w", BucketPendingConsents, err)
+	}
+	if time.Now().After(claimed.ExpiresAt) {
+		return nil, ErrConsentExpired
 	}
 	if subtle.ConstantTimeCompare([]byte(claimed.BindingHash), []byte(bindingHash)) != 1 {
 		// Another browser's record took the id in between. Put it back unless a newer one is
@@ -559,12 +566,28 @@ func (s *FileStorage) Sweep(ctx context.Context, now time.Time, unusedClientAge 
 	return removed, nil
 }
 
+// isStaleTemp reports whether a non-.json temporary file is old enough for Sweep to remove.
+// For .claim-<unix>-<rand> files created by take/TakePendingConsent, the age is measured from
+// the claim timestamp in the name rather than ModTime, because POSIX rename(2) preserves the
+// original record's mtime (which for a refresh token is typically older than fileStaleTemp).
+func isStaleTemp(name string, modTime, now time.Time) bool {
+	if rest, ok := strings.CutPrefix(name, ".claim-"); ok {
+		if tsStr, _, hasDash := strings.Cut(rest, "-"); hasDash {
+			if ts, err := strconv.ParseInt(tsStr, 10, 64); err == nil {
+				return now.Sub(time.Unix(ts, 0)) > fileStaleTemp
+			}
+		}
+	}
+	return now.Sub(modTime) > fileStaleTemp
+}
+
 // take claims the record for key and decodes it into v: the file is renamed away first, so of
 // several replicas taking one record exactly one succeeds and the rest get notFound.
 func (s *FileStorage) take(kind, key string, v any, notFound error) error {
 	path := s.path(kind, key)
-	// Renamed straight to a fresh random name: a miss (any bogus token) touches nothing.
-	claim := filepath.Join(filepath.Dir(path), ".claim-"+generateSecureToken(12))
+	// Renamed straight to a fresh random name carrying the claim timestamp: a miss (any bogus
+	// token) touches nothing, and Sweep will not mistake an old token's mtime for a stale claim.
+	claim := filepath.Join(filepath.Dir(path), fmt.Sprintf(".claim-%d-%s", time.Now().Unix(), generateSecureToken(12)))
 	if err := os.Rename(path, claim); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return notFound
@@ -574,6 +597,11 @@ func (s *FileStorage) take(kind, key string, v any, notFound error) error {
 	defer os.Remove(claim)
 	data, err := readFile(claim)
 	if err != nil {
+		// A transient read failure must not destroy the claimed record; Link puts it back
+		// without clobbering a newer record if one took its place.
+		if !errors.Is(err, fs.ErrNotExist) {
+			_ = os.Link(claim, path)
+		}
 		return err
 	}
 	if err := json.Unmarshal(data, v); err != nil {

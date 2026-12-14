@@ -36,8 +36,16 @@ func TestXMCPHeaderCaseVariantKeysRejected(t *testing.T) {
 		{"lone case variant of the bound key", tenantSchema, `{"Tenant":"evil"}`, nil, transport.InvalidParams},
 		{"two spellings of a nested bound key", nestedSchema, `{"target":{"region":"a","REGION":"b"}}`, []string{"Mcp-Param-Region", "a"}, transport.InvalidParams},
 		{"two spellings of a bound path's parent", nestedSchema, `{"target":{"region":"a"},"Target":{"region":"b"}}`, []string{"Mcp-Param-Region", "a"}, transport.InvalidParams},
+		{"exact duplicate top-level bound key", tenantSchema, `{"tenant":"acme","tenant":"evil"}`, []string{"Mcp-Param-TenantID", "evil"}, transport.InvalidParams},
+		{"duplicate bound key with trailing null", tenantSchema, `{"tenant":"victim","tenant":null}`, []string{"Mcp-Param-TenantID", ""}, transport.InvalidParams},
+		{"duplicate nested parent hiding inner bound key", nestedSchema, `{"target":{"region":"eu-west"},"target":{}}`, nil, transport.InvalidParams},
+		{"duplicate nested parent with trailing null", nestedSchema, `{"target":{"region":"eu-west"},"target":null}`, nil, transport.InvalidParams},
+		{"exact duplicate off the bound path is fine", tenantSchema, `{"tenant":"acme","query":"x","query":"y"}`, []string{"Mcp-Param-TenantID", "acme"}, 0},
 		{"case variants off the bound path are fine", tenantSchema, `{"tenant":"acme","query":"x","Query":"y"}`, []string{"Mcp-Param-TenantID", "acme"}, 0},
 		{"exact key alone is fine", tenantSchema, `{"tenant":"acme"}`, []string{"Mcp-Param-TenantID", "acme"}, 0},
+		{"empty string matches empty header", tenantSchema, `{"tenant":""}`, []string{"Mcp-Param-TenantID", ""}, 0},
+		{"json null does not match empty header", tenantSchema, `{"tenant":null}`, []string{"Mcp-Param-TenantID", ""}, transport.HeaderMismatch},
+		{"json null without header rejected", tenantSchema, `{"tenant":null}`, nil, transport.HeaderMismatch},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

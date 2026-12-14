@@ -560,6 +560,7 @@ func (svc *AuthService) handleClientRegistration(w http.ResponseWriter, r *http.
 	}
 
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusCreated)
 	json.NewEncoder(w).Encode(resp)
 }
@@ -578,24 +579,34 @@ func (svc *AuthService) checkRegisteredRedirectURI(raw string) string {
 	if u.Fragment != "" || strings.Contains(raw, "#") {
 		return fmt.Sprintf("redirect_uri %q must not contain a fragment", raw)
 	}
-	switch strings.ToLower(u.Scheme) {
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
 	case "javascript", "data", "vbscript", "file", "blob", "about":
 		return fmt.Sprintf("redirect_uri scheme %q is not permitted", u.Scheme)
 	case "http", "https":
 		// A browser repairs https:///evil.example/cb into https://evil.example/cb, but Go
-		// reads no host in it, so the consent screen would name no destination.
-		if u.Host == "" || u.Opaque != "" {
+		// reads no host in it, so the consent screen would name no destination. Checking
+		// Hostname() also refuses port-only hosts such as https://:8080/cb.
+		if u.Hostname() == "" || u.Opaque != "" {
 			return fmt.Sprintf("redirect_uri %q has no host", raw)
+		}
+		if u.User != nil {
+			return fmt.Sprintf("redirect_uri %q must not contain userinfo", raw)
 		}
 		// A code sent over plain http to another host crosses a network in the clear; native
 		// apps listening on this machine (RFC 8252 §7.3) are the exception.
-		if strings.EqualFold(u.Scheme, "http") && !isLoopbackHost(u.Hostname()) {
+		if scheme == "http" && !isLoopbackHost(u.Hostname()) {
 			return fmt.Sprintf("redirect_uri %q uses http; only https, or http to localhost or a loopback address, is accepted", raw)
 		}
 	}
-	if len(svc.allowedRedirectHosts) > 0 && !svc.allowedRedirectHosts[strings.ToLower(u.Hostname())] {
-		return fmt.Sprintf("redirect_uri host %q is not permitted by this server's registration policy",
-			u.Hostname())
+	if len(svc.allowedRedirectHosts) > 0 {
+		if scheme != "https" && scheme != "http" {
+			return fmt.Sprintf("redirect_uri scheme %q is not permitted by this server's registration policy", u.Scheme)
+		}
+		if !svc.allowedRedirectHosts[strings.ToLower(u.Hostname())] {
+			return fmt.Sprintf("redirect_uri host %q is not permitted by this server's registration policy",
+				u.Hostname())
+		}
 	}
 	return ""
 }

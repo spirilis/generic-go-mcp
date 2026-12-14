@@ -170,6 +170,10 @@ func NewAuthService(cfg *config.AuthConfig, opts ...Option) (_ *AuthService, err
 	if len(allowed) > 0 {
 		svc.allowedClients = make(map[string]bool, len(allowed))
 		for _, id := range allowed {
+			if strings.TrimSpace(id) == "" || id != strings.TrimSpace(id) {
+				svc.bg.Close()
+				return nil, fmt.Errorf("allowedClients: invalid empty or whitespace-padded client ID %q", id)
+			}
 			svc.allowedClients[id] = true
 		}
 	}

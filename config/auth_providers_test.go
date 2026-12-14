@@ -466,3 +466,69 @@ func TestUnknownAuthKeyAlwaysFails(t *testing.T) {
 		t.Errorf("Resolve: %v; want an error naming auth.github.clientSecrt", err)
 	}
 }
+
+// Typos and empty access: blocks hidden behind YAML anchors (*alias) or merge keys (<<:)
+// must still be caught, because yaml.v3 resolves aliases and merges when decoding.
+func TestUnknownAuthKeyAndEmptyAccessThroughAliasesAndMerges(t *testing.T) {
+	t.Run("merge_hides_typo", func(t *testing.T) {
+		yamlText := `
+base_auth: &base
+  enabled: true
+  github:
+    clientId: x
+    clientSecret: y
+  allowList:
+    users: [octocat]
+auth:
+  <<: *base
+`
+		a := authFromYAML(t, yamlText)
+		if got := a.UnknownKeys(); !reflect.DeepEqual(got, []string{"auth.allowList"}) {
+			t.Errorf("UnknownKeys = %v, want [auth.allowList]", got)
+		}
+		if _, err := a.Resolve(); err == nil || !strings.Contains(err.Error(), "auth.allowList") {
+			t.Errorf("Resolve: %v; want error naming auth.allowList", err)
+		}
+	})
+
+	t.Run("alias_hides_typo", func(t *testing.T) {
+		yamlText := `
+base_gh: &gh
+  clientId: x
+  clientSecrt: y
+auth:
+  enabled: true
+  github: *gh
+  allowlist:
+    users: [octocat]
+`
+		a := authFromYAML(t, yamlText)
+		if got := a.UnknownKeys(); !reflect.DeepEqual(got, []string{"auth.github.clientSecrt"}) {
+			t.Errorf("UnknownKeys = %v, want [auth.github.clientSecrt]", got)
+		}
+	})
+
+	t.Run("merge_carries_empty_access", func(t *testing.T) {
+		yamlText := `
+base_auth: &base
+  enabled: true
+  github:
+    clientId: x
+    clientSecret: y
+  access:
+auth:
+  <<: *base
+`
+		a := authFromYAML(t, yamlText)
+		if a.Access == nil {
+			t.Fatal("merged empty access: left Access nil (would fail open as legacy)")
+		}
+		res, err := a.Resolve()
+		if err != nil {
+			t.Fatalf("Resolve: %v", err)
+		}
+		if res.LegacyOpen {
+			t.Error("merged empty access: resolved to LegacyOpen")
+		}
+	})
+}

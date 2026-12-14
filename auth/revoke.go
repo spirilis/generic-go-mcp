@@ -77,10 +77,13 @@ func (svc *AuthService) revokeRefresh(ctx context.Context, clientID, token strin
 		if tomb.ClientID != clientID {
 			return false, errOtherClientsToken
 		}
+		if err := svc.revokeFrom(ctx, tomb); err != nil {
+			return false, err
+		}
 		if err := svc.storage.DeleteRefreshToken(ctx, tomb.Token); err != nil && !errors.Is(err, ErrTokenNotFound) {
 			return false, err
 		}
-		return true, svc.revokeFrom(ctx, tomb)
+		return true, nil
 	}
 	if err != nil {
 		return false, err

@@ -259,7 +259,9 @@ func (s *Server) handleSubscriptionsListen(ctx context.Context, id json.RawMessa
 			w.WriteMessage(transport.NewSuccessResponse(id, closing))
 			return
 		case n := <-sub.ch:
-			_ = w.WriteNotification(n.method, withSubscriptionMeta(n.params, id))
+			if err := w.WriteNotification(n.method, withSubscriptionMeta(n.params, id)); err != nil {
+				return
+			}
 		}
 	}
 }

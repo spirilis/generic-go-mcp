@@ -3,8 +3,10 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -376,5 +378,62 @@ func TestMaxListensPerPrincipalIsConfigurable(t *testing.T) {
 	gracefulClosure(t, hs[0], 100)
 	for _, h := range append(hs[1:], extra) {
 		h.stop()
+	}
+}
+
+// MaxListensPerPrincipal above maxListensTotal is clamped so one principal cannot configure
+// its way around the global ceiling.
+func TestMaxListensPerPrincipalClampedToTotal(t *testing.T) {
+	srv := NewServer(NewToolRegistry(), NewResourceRegistry(), &ServerConfig{
+		Name: "t", Version: "0", PrincipalFromContext: principalFromTestContext, MaxListensPerPrincipal: maxListensTotal + 50,
+	})
+	if srv.broker.perPrincipalCap != maxListensTotal {
+		t.Fatalf("perPrincipalCap = %d, want clamped to %d", srv.broker.perPrincipalCap, maxListensTotal)
+	}
+}
+
+type failingAfterAckWriter struct {
+	acked atomic.Bool
+}
+
+func (w *failingAfterAckWriter) WriteNotification(method string, params interface{}) error {
+	if method == "notifications/subscriptions/acknowledged" {
+		w.acked.Store(true)
+		return nil
+	}
+	return errors.New("broken pipe")
+}
+
+func (w *failingAfterAckWriter) WriteMessage([]byte) error { return nil }
+
+// A permanent WriteNotification failure in the relay loop exits handleSubscriptionsListen
+// immediately instead of holding a broker slot and goroutine until ctx cancellation.
+func TestSubscriptionExitsOnNotificationWriteError(t *testing.T) {
+	tools := NewToolRegistry()
+	srv := NewServer(tools, NewResourceRegistry(), &ServerConfig{Name: "t", Version: "0"})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	w := &failingAfterAckWriter{}
+	done := make(chan struct{})
+	req := buildRequest(t, 1, "subscriptions/listen", map[string]interface{}{"_meta": validMeta(), "notifications": map[string]interface{}{"toolsListChanged": true}})
+	go func() {
+		defer close(done)
+		srv.HandleMessage(ctx, req, w)
+	}()
+	deadline := time.Now().Add(time.Second)
+	for !w.acked.Load() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !w.acked.Load() {
+		t.Fatal("listen did not acknowledge")
+	}
+	tools.Register(Tool{Name: "ping", InputSchema: json.RawMessage(`{"type":"object"}`)}, func(context.Context, *ToolRequest) (Result, error) {
+		return &ToolCallResult{}, nil
+	})
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("handleSubscriptionsListen did not exit after WriteNotification failed")
 	}
 }

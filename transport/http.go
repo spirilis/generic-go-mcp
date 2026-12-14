@@ -12,6 +12,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -135,8 +136,8 @@ type HTTPTransportConfig struct {
 	// Registering "/mcp" here is undefined behavior: Start registers it afterwards, and
 	// http.ServeMux panics on a duplicate pattern. The auth routes registered after this hook
 	// would panic the same way, so an embedder must not claim /authorize, /authorize/provider,
-	// /token, /callback, /register, /consent, /admin/ or /.well-known/ either when AuthService
-	// is set. An embedder
+	// /token, /callback, /register, /revoke, /consent, /admin/ or /.well-known/ either when
+	// AuthService is set. An embedder
 	// that owns its own http.Server mounts Handler instead.
 	ExtraRoutes func(mux *http.ServeMux)
 }
@@ -300,8 +301,9 @@ func (t *HTTPTransport) Start(handler MessageHandler) error {
 			"host", t.config.Host, "port", t.config.Port)
 	}
 
+	host := strings.TrimSuffix(strings.TrimPrefix(t.config.Host, "["), "]")
 	t.server = &http.Server{
-		Addr:    fmt.Sprintf("%s:%d", t.config.Host, t.config.Port),
+		Addr:    net.JoinHostPort(host, strconv.Itoa(t.config.Port)),
 		Handler: t.buildMux(),
 		// Bound how long a client may take to send its request, so a slow-loris client
 		// cannot tie up a connection indefinitely. WriteTimeout is deliberately left unset:
@@ -461,7 +463,6 @@ func (t *HTTPTransport) handleGet(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// shortSessionID is how logs name a legacy session: its id is a bearer credential for the
 // legacyKnown, legacyDone and legacyTerminate ask the legacy session store, passing the
 // request's context when the store binds sessions to callers (LegacySessionsForCaller).
 func (t *HTTPTransport) legacyKnown(ctx context.Context, id string) bool {
@@ -485,6 +486,7 @@ func (t *HTTPTransport) legacyTerminate(ctx context.Context, id string) bool {
 	return t.legacySessions.Terminate(id)
 }
 
+// shortSessionID is how logs name a legacy session: its id is a bearer credential for the
 // session, so never the whole of it.
 func shortSessionID(id string) string {
 	if len(id) > 8 {
@@ -527,7 +529,10 @@ func isDefaultLocalOrigin(origin string) bool {
 	if err != nil {
 		return false
 	}
-	switch u.Hostname() {
+	if (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	switch strings.ToLower(u.Hostname()) {
 	case "localhost", "127.0.0.1", "::1":
 		return true
 	default:
@@ -542,14 +547,23 @@ func (t *HTTPTransport) setCORSHeaders(w http.ResponseWriter, r *http.Request, o
 	} else if len(t.config.AllowedOrigins) == 1 && t.config.AllowedOrigins[0] == "*" {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 	}
+	var expose []string
 	if t.legacySessions != nil {
 		w.Header().Set("Access-Control-Allow-Methods", "POST, GET, DELETE, OPTIONS")
 		// A browser client cannot read the Mcp-Session-Id header the legacy handshake
 		// mints unless it is explicitly exposed — merely allowing it in the request
 		// direction is not enough, and every later request would then fail.
-		w.Header().Set("Access-Control-Expose-Headers", SessionIDHeader)
+		expose = append(expose, SessionIDHeader)
 	} else {
 		w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+	}
+	if t.authService != nil {
+		// RFC 9728 / OAuth discovery: a browser MCP client needs WWW-Authenticate exposed
+		// on 401 responses so it can read the resource_metadata URL.
+		expose = append(expose, "WWW-Authenticate")
+	}
+	if len(expose) > 0 {
+		w.Header().Set("Access-Control-Expose-Headers", strings.Join(expose, ", "))
 	}
 	if reqHeaders := r.Header.Get("Access-Control-Request-Headers"); reqHeaders != "" {
 		w.Header().Set("Access-Control-Allow-Headers", reqHeaders)
@@ -675,11 +689,17 @@ func isMirroredHeader(canonical string) bool {
 
 // duplicatedMirroredHeader finds a mirrored header given more than once, counting names that
 // differ only in case as one (net/http canonicalizes them; a hand-built Header may not have).
-func duplicatedMirroredHeader(h http.Header) (string, bool) {
+// When paramOnly is true, only Mcp-Param-* headers are checked (for legacy requests that skip
+// modern transport header requirements yet still flow through collectHeaders/validateToolHeaders).
+func duplicatedMirroredHeader(h http.Header, paramOnly bool) (string, bool) {
 	counts := make(map[string]int)
 	for name, vals := range h {
 		c := textproto.CanonicalMIMEHeaderKey(name)
-		if !isMirroredHeader(c) {
+		if paramOnly {
+			if !strings.HasPrefix(c, ParamHeaderPrefix) {
+				continue
+			}
+		} else if !isMirroredHeader(c) {
 			continue
 		}
 		if counts[c] += len(vals); counts[c] > 1 {
@@ -699,11 +719,12 @@ func collectHeaders(r *http.Request) RequestHeaders {
 		if len(vals) == 0 {
 			continue
 		}
-		if strings.HasPrefix(name, ParamHeaderPrefix) ||
+		c := textproto.CanonicalMIMEHeaderKey(name)
+		if strings.HasPrefix(c, ParamHeaderPrefix) ||
 			strings.EqualFold(name, NameHeader) ||
 			strings.EqualFold(name, MethodHeader) ||
 			strings.EqualFold(name, ProtocolVersionHeader) {
-			values[name] = vals[0]
+			values[c] = vals[0]
 		}
 	}
 	return RequestHeaders{Values: values}
@@ -774,18 +795,22 @@ func (t *HTTPTransport) handlePost(w http.ResponseWriter, r *http.Request) {
 	// layer is actually claiming it, since demanding these headers of a client speaking a
 	// revision where they don't exist would reject every legacy call before the
 	// compatibility layer ever saw it.
-	if req.Method != "initialize" && !legacy {
+	if req.Method != "initialize" {
 		// A mirrored header sent more than once is ambiguous: an intermediary may route on
 		// one copy while this server checks another. No conforming client sends one twice.
-		if name, dup := duplicatedMirroredHeader(r.Header); dup {
+		// Legacy requests still pass Mcp-Param-* into validateToolHeaders via collectHeaders,
+		// so duplicate Mcp-Param-* headers are refused on legacy requests too.
+		if name, dup := duplicatedMirroredHeader(r.Header, legacy); dup {
 			logging.Debug("HTTP header validation failed: duplicated header", "header", name, "remote_addr", r.RemoteAddr)
 			writeHTTPError(w, http.StatusBadRequest, req.ID, HeaderMismatch, fmt.Sprintf("header %s is present more than once", name))
 			return
 		}
-		if verr := t.validateHeaders(r, req); verr != nil {
-			logging.Debug("HTTP header validation failed", "error", verr, "remote_addr", r.RemoteAddr)
-			writeHTTPError(w, http.StatusBadRequest, req.ID, HeaderMismatch, verr.Error())
-			return
+		if !legacy {
+			if verr := t.validateHeaders(r, req); verr != nil {
+				logging.Debug("HTTP header validation failed", "error", verr, "remote_addr", r.RemoteAddr)
+				writeHTTPError(w, http.StatusBadRequest, req.ID, HeaderMismatch, verr.Error())
+				return
+			}
 		}
 	}
 

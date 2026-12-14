@@ -44,10 +44,11 @@ func WithRoles(roles ...Role) Option {
 // The service owns s from the call to NewAuthService: if NewAuthService returns an error it
 // has closed s, and otherwise AuthService.Close closes it. Either way s is closed exactly once.
 //
-// Two optional interfaces matter for such a store. Without Sweeper nothing expired is ever
+// Three optional interfaces matter for such a store. Without Sweeper nothing expired is ever
 // removed, and /register refuses new clients once 2000 self-registered clients have piled
 // up. Without UserIterator the startup check that a provider's issuer has not
-// changed (see "Upgrading to v0.12.0" in the README) is skipped.
+// changed (see "Upgrading to v0.12.0" in the README) is skipped. Without TokenTaker, codes
+// and refresh tokens fall back to get+delete instead of atomic single-use claims.
 func WithStorage(s Storage) Option {
 	return func(o *serviceOptions) { o.storage = s }
 }

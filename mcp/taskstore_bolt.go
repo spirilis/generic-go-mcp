@@ -128,13 +128,17 @@ func (b *boltTaskStore) sweep(now time.Time) error {
 		if tasks == nil || nonces == nil {
 			return nil
 		}
+		var dead [][]byte
 		c := tasks.Cursor()
 		for k, v := c.First(); k != nil; k, v = c.Next() {
 			var rec taskRecord
 			if json.Unmarshal(v, &rec) != nil || (rec.terminal() && now.After(rec.ExpiresAt)) {
-				if err := c.Delete(); err != nil {
-					return err
-				}
+				dead = append(dead, append([]byte(nil), k...))
+			}
+		}
+		for _, k := range dead {
+			if err := tasks.Delete(k); err != nil {
+				return err
 			}
 		}
 		return sweepNonces(nonces, now)
@@ -142,12 +146,16 @@ func (b *boltTaskStore) sweep(now time.Time) error {
 }
 
 func sweepNonces(nonces *bolt.Bucket, now time.Time) error {
+	var dead [][]byte
 	c := nonces.Cursor()
 	for k, v := c.First(); k != nil; k, v = c.Next() {
 		if len(v) != 8 || now.Unix() > int64(binary.BigEndian.Uint64(v)) {
-			if err := c.Delete(); err != nil {
-				return err
-			}
+			dead = append(dead, append([]byte(nil), k...))
+		}
+	}
+	for _, k := range dead {
+		if err := nonces.Delete(k); err != nil {
+			return err
 		}
 	}
 	return nil

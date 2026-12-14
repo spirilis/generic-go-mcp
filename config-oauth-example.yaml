@@ -142,13 +142,15 @@ auth:
       redirectUris:
         - "https://app.example.com/oauth/callback"
 
-  # Dynamic client registration (RFC 7591) at <issuer>/register is always on. A self-registered
-  # client must be approved by each user on a consent screen before it first receives a code.
-  # Clients listed under `clients` above skip that screen.
+  # Dynamic client registration (RFC 7591) at <issuer>/register is on by default. Set
+  # registration.enabled: false to disable /register for deployments with only fixed clients. A
+  # self-registered client must be approved by each user on a consent screen before it first
+  # receives a code. Clients listed under `clients` above skip that screen.
   #
   # Optionally, restrict which hosts a self-registered client may use as its redirect_uri.
   # Entries are bare hostnames (no scheme, port or path), compared case-insensitively.
   # registration:
+  #   enabled: true
   #   allowedRedirectHosts:
   #     - "claude.ai"
   #     - "localhost"

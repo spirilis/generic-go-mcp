@@ -190,7 +190,7 @@ func NewServer(registry *ToolRegistry, resourceRegistry *ResourceRegistry, confi
 
 	broker := newBroker()
 	if cfg.MaxListensPerPrincipal > 0 {
-		broker.perPrincipalCap = cfg.MaxListensPerPrincipal
+		broker.perPrincipalCap = min(cfg.MaxListensPerPrincipal, maxListensTotal)
 	}
 	registry.onChange = broker.notifyToolsListChanged
 	resourceRegistry.onChange = broker.notifyResourcesListChanged

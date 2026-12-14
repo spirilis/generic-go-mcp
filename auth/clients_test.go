@@ -115,8 +115,32 @@ func TestRegistrationRefusesHTTPExceptLoopback(t *testing.T) {
 		}
 	}
 	for _, uri := range []string{"http://localhost:33418/callback", "http://127.0.0.1/cb", "http://127.1.2.3:9/cb", "http://[::1]:8080/cb", "https://app.example.com/cb"} {
-		if rec := registerRaw(t, svc, "c", uri); rec.Code != http.StatusCreated {
+		rec := registerRaw(t, svc, "c", uri)
+		if rec.Code != http.StatusCreated {
 			t.Errorf("%s: %d %s, want 201", uri, rec.Code, rec.Body)
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Errorf("%s: Cache-Control = %q, want no-store", uri, cc)
+		}
+	}
+	for _, uri := range []string{"https://:8080/cb", "https://user:pass@app.example.com/cb"} {
+		if rec := registerRaw(t, svc, "c", uri); rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: %d, want 400", uri, rec.Code)
+		}
+	}
+}
+
+func TestAllowedClientsRejectsEmptyEntries(t *testing.T) {
+	for _, bad := range []string{"", "  ", " ui "} {
+		svc, err := NewAuthService(&config.AuthConfig{
+			Enabled: true, Issuer: "https://mcp.example.com",
+			Storage: config.StorageConfig{DBPath: t.TempDir() + "/auth.db"},
+			Access:  &config.AccessConfig{Rules: []config.AccessRule{{Provider: "github", Anyone: true}}, AllowedClients: []string{bad}},
+			GitHub:  config.GitHubConfig{ClientID: "id", ClientSecret: "secret"},
+		})
+		if err == nil {
+			svc.Close()
+			t.Errorf("allowedClients entry %q: expected startup error", bad)
 		}
 	}
 }

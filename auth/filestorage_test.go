@@ -452,3 +452,35 @@ func TestTwoServicesShareAFileStore(t *testing.T) {
 		t.Errorf("a rotated refresh token at b: %d %s, want 400 invalid_grant", rec.Code, rec.Body)
 	}
 }
+
+// A refresh token older than fileStaleTemp (1h) keeps its old mtime across POSIX rename(2).
+// Sweep must measure a .claim-<unix>-<rand> file's age from the claim timestamp, not ModTime,
+// so an in-flight TakeRefreshToken is never unlinked by a concurrent sweep.
+func TestFileStorageSweepKeepsFreshClaimWithOldMtime(t *testing.T) {
+	a, _, dir := twoReplicas(t)
+	ctx := context.Background()
+	now := time.Now()
+
+	freshClaim := filepath.Join(dir, BucketRefreshTokens, fmt.Sprintf(".claim-%d-abc123", now.Unix()))
+	staleClaim := filepath.Join(dir, BucketRefreshTokens, fmt.Sprintf(".claim-%d-old456", now.Add(-2*time.Hour).Unix()))
+	for _, p := range []string{freshClaim, staleClaim} {
+		if err := os.WriteFile(p, []byte(`{"token":"x"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		// Both inherit an old mtime (e.g. a 2-day-old refresh token renamed into a claim).
+		old := now.Add(-48 * time.Hour)
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := a.Sweep(ctx, now, 24*time.Hour); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if _, err := os.Stat(freshClaim); err != nil {
+		t.Errorf("in-flight claim with old mtime was deleted by Sweep: %v", err)
+	}
+	if _, err := os.Stat(staleClaim); !os.IsNotExist(err) {
+		t.Errorf("stale claim survived Sweep (%v)", err)
+	}
+}

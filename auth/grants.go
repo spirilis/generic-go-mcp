@@ -82,16 +82,19 @@ func (svc *AuthService) replayed(ctx context.Context, tomb *RefreshToken) {
 	}
 	logging.Warn("refresh grant: a rotated refresh token was replayed; revoking its sign-in",
 		"family", shortID(tomb.FamilyID), "client_id", tomb.ClientID)
-	if err := svc.storage.DeleteRefreshToken(ctx, tomb.Token); err != nil && !errors.Is(err, ErrTokenNotFound) {
-		logging.Error("refresh grant: deleting a replayed tombstone failed", "family", shortID(tomb.FamilyID), "error", err)
-	}
 	if err := svc.revokeFrom(ctx, tomb); err != nil {
 		logging.Error("refresh grant: revoking a replayed sign-in failed", "family", shortID(tomb.FamilyID), "error", err)
+		return
+	}
+	if err := svc.storage.DeleteRefreshToken(ctx, tomb.Token); err != nil && !errors.Is(err, ErrTokenNotFound) {
+		logging.Error("refresh grant: deleting a replayed tombstone failed", "family", shortID(tomb.FamilyID), "error", err)
 	}
 }
 
 // revokeFrom deletes rt's access token and every refresh token after it in its chain, with
-// their access tokens. The caller deletes rt itself.
+// their access tokens. The caller deletes rt itself only after revokeFrom succeeds, and
+// descendants are removed from tail to head so a transient store error leaves the chain
+// reachable on retry.
 func (svc *AuthService) revokeFrom(ctx context.Context, rt *RefreshToken) error {
 	var firstErr error
 	keep := func(err error) {
@@ -99,28 +102,45 @@ func (svc *AuthService) revokeFrom(ctx context.Context, rt *RefreshToken) error 
 			firstErr = err
 		}
 	}
-	// A chain holds at most a tombstone and the live token after it; the bound guards a store
-	// that hands back a cycle.
-	for i := 0; rt != nil && i < 8; i++ {
-		if rt.AccessKey != "" {
-			keep(svc.storage.DeleteAccessToken(ctx, rt.AccessKey))
-		}
-		if rt.Next == "" {
-			break
-		}
-		next, err := svc.storage.GetRefreshToken(ctx, rt.Next)
+	// Walk the chain first (at most a tombstone and the live token after it; the bound guards
+	// a store that hands back a cycle).
+	type link struct {
+		key string // storage key of rec (empty for the caller-owned head rt)
+		rec *RefreshToken
+	}
+	chain := []link{{rec: rt}}
+	cur := rt
+	for i := 0; cur != nil && cur.Next != "" && i < 8; i++ {
+		next, err := svc.storage.GetRefreshToken(ctx, cur.Next)
 		if err != nil {
 			keep(err)
 			break
 		}
-		keep(svc.storage.DeleteRefreshToken(ctx, rt.Next))
-		rt = next
+		if next == nil {
+			break
+		}
+		chain = append(chain, link{key: cur.Next, rec: next})
+		cur = next
+	}
+	// Delete from the tail back toward rt: each node's access token is removed before its
+	// refresh record, and a node's refresh record is only removed once no error occurred on
+	// it or any descendant, so a 503 retry can traverse the remaining links.
+	for i := len(chain) - 1; i >= 0; i-- {
+		if chain[i].rec.AccessKey != "" {
+			keep(svc.storage.DeleteAccessToken(ctx, chain[i].rec.AccessKey))
+		}
+		if chain[i].key != "" && firstErr == nil {
+			keep(svc.storage.DeleteRefreshToken(ctx, chain[i].key))
+		}
 	}
 	return firstErr
 }
 
-// revokeLive revokes the sign-in a live refresh token belongs to: the token itself, the access
-// token issued with it, and the tombstone of the token it replaced with that one's access token.
+// revokeLive revokes the sign-in a live refresh token belongs to: the access token issued with
+// it, the tombstone of the token it replaced with that one's access token, and finally the live
+// token itself. Deleting linked records before the entry-point key ensures that if a transient
+// store error produces a 503, the client's retry still finds the entry point and finishes the
+// revocation instead of answering 200 with live access tokens left behind.
 func (svc *AuthService) revokeLive(ctx context.Context, rt *RefreshToken, key string) error {
 	var firstErr error
 	keep := func(err error) {
@@ -128,17 +148,28 @@ func (svc *AuthService) revokeLive(ctx context.Context, rt *RefreshToken, key st
 			firstErr = err
 		}
 	}
-	keep(svc.storage.DeleteRefreshToken(ctx, key))
 	if rt.AccessKey != "" {
 		keep(svc.storage.DeleteAccessToken(ctx, rt.AccessKey))
 	}
 	if rt.Prev != "" {
-		if prev, err := svc.storage.GetRefreshToken(ctx, rt.Prev); err == nil && prev != nil {
+		prev, err := svc.storage.GetRefreshToken(ctx, rt.Prev)
+		if err != nil {
+			keep(err)
+		} else if prev != nil {
+			prevErr := false
 			if prev.AccessKey != "" {
-				keep(svc.storage.DeleteAccessToken(ctx, prev.AccessKey))
+				if derr := svc.storage.DeleteAccessToken(ctx, prev.AccessKey); derr != nil && !errors.Is(derr, ErrTokenNotFound) {
+					keep(derr)
+					prevErr = true
+				}
+			}
+			if !prevErr {
+				keep(svc.storage.DeleteRefreshToken(ctx, rt.Prev))
 			}
 		}
-		keep(svc.storage.DeleteRefreshToken(ctx, rt.Prev))
+	}
+	if firstErr == nil {
+		keep(svc.storage.DeleteRefreshToken(ctx, key))
 	}
 	return firstErr
 }

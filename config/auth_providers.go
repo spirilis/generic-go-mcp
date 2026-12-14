@@ -146,7 +146,7 @@ type ResolvedAuth struct {
 	LegacyForm bool
 
 	// UnknownKeys are the keys under auth: that the configuration file holds but no field
-	// reads, most likely misspellings (AuthConfig.UnknownKeys). The service logs them.
+	// reads, most likely misspellings (AuthConfig.UnknownKeys). Resolve refuses them.
 	UnknownKeys []string
 }
 
@@ -185,7 +185,6 @@ func markEmptyAccess(doc *yaml.Node, cfg *Config) {
 	}
 }
 
-// mappingValue returns the value of key in a mapping node (or a document holding one).
 // UnknownKeys returns the keys under auth: that Load found in the file but no field reads, as
 // dotted paths ("auth.allowList"). The decoder drops such keys silently, and a misspelt
 // allowlist dropped that way leaves the legacy form admitting every GitHub account; Resolve
@@ -202,13 +201,28 @@ func recordUnknownAuthKeys(doc *yaml.Node, cfg *Config) {
 		return
 	}
 	if auth := mappingValue(doc, "auth"); auth != nil {
-		cfg.Auth.unknownKeys = unknownYAMLKeys(auth, reflect.TypeOf(AuthConfig{}), "auth", nil)
+		cfg.Auth.unknownKeys = unknownYAMLKeys(auth, reflect.TypeOf(AuthConfig{}), "auth", nil, 0)
 	}
 }
 
+func derefYAML(n *yaml.Node) *yaml.Node {
+	for depth := 0; n != nil && n.Kind == yaml.AliasNode && depth < 16; depth++ {
+		n = n.Alias
+	}
+	return n
+}
+
 // unknownYAMLKeys appends to out the keys of mapping n that no yaml-tagged field of struct
-// type t reads, descending into nested structs, pointers to them and slices of them.
-func unknownYAMLKeys(n *yaml.Node, t reflect.Type, path string, out []string) []string {
+// type t reads, descending into nested structs, pointers to them, slices of them, YAML
+// aliases, and <<: merge mappings.
+func unknownYAMLKeys(n *yaml.Node, t reflect.Type, path string, out []string, depth int) []string {
+	if depth > 32 {
+		return out
+	}
+	n = derefYAML(n)
+	if n == nil {
+		return out
+	}
 	for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice {
 		t = t.Elem()
 	}
@@ -218,7 +232,7 @@ func unknownYAMLKeys(n *yaml.Node, t reflect.Type, path string, out []string) []
 	switch n.Kind {
 	case yaml.SequenceNode:
 		for i, item := range n.Content {
-			out = unknownYAMLKeys(item, t, fmt.Sprintf("%s[%d]", path, i), out)
+			out = unknownYAMLKeys(item, t, fmt.Sprintf("%s[%d]", path, i), out, depth+1)
 		}
 		return out
 	case yaml.MappingNode:
@@ -242,28 +256,73 @@ func unknownYAMLKeys(n *yaml.Node, t reflect.Type, path string, out []string) []
 	}
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		key := n.Content[i].Value
-		ft, ok := fields[key]
-		if !ok {
-			if key != "<<" { // a merge key is read by the decoder itself
-				out = append(out, path+"."+key)
+		if key == "<<" {
+			// Walk merged anchor(s) against the same struct type and path so typos hidden
+			// inside a YAML anchor merged into auth: are still caught.
+			merged := derefYAML(n.Content[i+1])
+			if merged != nil {
+				switch merged.Kind {
+				case yaml.MappingNode:
+					out = unknownYAMLKeys(merged, t, path, out, depth+1)
+				case yaml.SequenceNode:
+					for _, item := range merged.Content {
+						out = unknownYAMLKeys(item, t, path, out, depth+1)
+					}
+				}
 			}
 			continue
 		}
-		out = unknownYAMLKeys(n.Content[i+1], ft, path+"."+key, out)
+		ft, ok := fields[key]
+		if !ok {
+			out = append(out, path+"."+key)
+			continue
+		}
+		out = unknownYAMLKeys(n.Content[i+1], ft, path+"."+key, out, depth+1)
 	}
 	return out
 }
 
+// mappingValue returns the value of key in a mapping node (or a document holding one),
+// dereferencing YAML aliases and <<: merge keys.
 func mappingValue(n *yaml.Node, key string) *yaml.Node {
+	return mappingValueDepth(n, key, 0)
+}
+
+func mappingValueDepth(n *yaml.Node, key string, depth int) *yaml.Node {
+	if n == nil || depth > 32 {
+		return nil
+	}
 	if n.Kind == yaml.DocumentNode && len(n.Content) == 1 {
 		n = n.Content[0]
 	}
-	if n.Kind != yaml.MappingNode {
+	n = derefYAML(n)
+	if n == nil || n.Kind != yaml.MappingNode {
 		return nil
 	}
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		if n.Content[i].Value == key {
-			return n.Content[i+1]
+			return derefYAML(n.Content[i+1])
+		}
+	}
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		if n.Content[i].Value != "<<" {
+			continue
+		}
+		merged := derefYAML(n.Content[i+1])
+		if merged == nil {
+			continue
+		}
+		switch merged.Kind {
+		case yaml.MappingNode:
+			if v := mappingValueDepth(merged, key, depth+1); v != nil {
+				return v
+			}
+		case yaml.SequenceNode:
+			for _, item := range merged.Content {
+				if v := mappingValueDepth(item, key, depth+1); v != nil {
+					return v
+				}
+			}
 		}
 	}
 	return nil

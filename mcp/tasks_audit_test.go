@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	bolt "go.etcd.io/bbolt"
+
 	"github.com/spirilis/generic-go-mcp/transport"
 )
 
@@ -393,6 +395,18 @@ func TestBoltSweepRemovesEveryExpiredRecord(t *testing.T) {
 	}
 	if len(refs) != live {
 		t.Errorf("after one sweep %d records remain, want %d", len(refs), live)
+	}
+	var remainingNonces int
+	if err := store.db.View(func(tx *bolt.Tx) error {
+		return tx.Bucket(boltNoncesBucket).ForEach(func(k, v []byte) error {
+			remainingNonces++
+			return nil
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if remainingNonces != 0 {
+		t.Errorf("after one sweep %d expired nonces remain, want 0", remainingNonces)
 	}
 }
 

@@ -436,6 +436,10 @@ func TestRegistrationHonorsAllowedRedirectHosts(t *testing.T) {
 		"https://evil.example/cb",
 		"https://claude.ai.evil.example/cb",
 		"com.example.app:/oauth/callback", // no host, so nothing to match
+		"evil://claude.ai/cb",             // custom scheme cannot piggyback on an allowed web host
+		"ftp://claude.ai/cb",
+		"https://user:pass@claude.ai/cb",
+		"https://:8080/cb",
 	} {
 		if rec := registerRaw(t, svc, "x", uri); rec.Code != http.StatusBadRequest {
 			t.Errorf("%q: status %d, want 400 under the allowlist", uri, rec.Code)

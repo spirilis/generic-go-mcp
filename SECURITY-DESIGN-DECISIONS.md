@@ -105,9 +105,11 @@ exactly this. Clients from `auth.clients` are exempt: the operator chose them.
 
 ### `invalid_client` and `unauthorized_client` answer 400, not 401
 
-The token endpoint answers every error with 400, except outages, which are 503 (`tokenError`). The
-reason is that a client treats a 401 at the token endpoint inconsistently, and some start a new
-sign-in. This is long-standing behaviour, kept for compatibility.
+The token endpoint answers client errors with 400 (`invalid_client`, `unauthorized_client`,
+`invalid_grant`, `invalid_request`, etc.), internal errors with 500 (`server_error`), and store
+outages with 503 (`temporarily_unavailable`) (`tokenError`). The reason is that a client treats a
+401 at the token endpoint inconsistently, and some start a new sign-in. This is long-standing
+behaviour, kept for compatibility.
 
 ## MCP protocol (`mcp/`)
 

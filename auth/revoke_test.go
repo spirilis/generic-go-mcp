@@ -1,7 +1,9 @@
 package auth
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -126,4 +128,108 @@ func TestMetadataAdvertisesRevocation(t *testing.T) {
 	if md.RevocationEndpoint != "https://mcp.example.com/revoke" {
 		t.Errorf("revocation_endpoint = %q", md.RevocationEndpoint)
 	}
+}
+
+type failingDeleteAccessStore struct {
+	Storage
+	failDeleteAccess bool
+	failGetPrev      bool
+}
+
+func (f *failingDeleteAccessStore) DeleteAccessToken(ctx context.Context, token string) error {
+	if f.failDeleteAccess {
+		return errors.New("transient access delete error")
+	}
+	return f.Storage.DeleteAccessToken(ctx, token)
+}
+
+func (f *failingDeleteAccessStore) GetRefreshToken(ctx context.Context, token string) (*RefreshToken, error) {
+	if f.failGetPrev && strings.HasPrefix(token, "rotated:") {
+		return nil, errors.New("transient prev lookup error")
+	}
+	return f.Storage.GetRefreshToken(ctx, token)
+}
+
+func rotateRefresh(t *testing.T, svc *AuthService, client *RegisteredClient, refresh string) (string, string) {
+	t.Helper()
+	rec := postToken(svc, refreshForm(client, refresh))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("refresh: %d %s", rec.Code, rec.Body)
+	}
+	next := decodeTokens(t, rec.Body.Bytes())
+	return next.AccessToken, next.RefreshToken
+}
+
+// If a store outage interrupts revocation mid-way, /revoke answers 503 and keeps the entry
+// point intact so the client's retry finishes revoking the linked access/refresh tokens.
+func TestRevokeRetryAfterTransientStoreError(t *testing.T) {
+	t.Run("live_refresh_delete_access_fails", func(t *testing.T) {
+		svc, client := newTestAuthService(t)
+		testUser(t, svc)
+		_, access1, refresh1 := codeGrant(t, svc, client)
+		access2, refresh2 := rotateRefresh(t, svc, client, refresh1)
+
+		flaky := &failingDeleteAccessStore{Storage: svc.storage, failDeleteAccess: true}
+		svc.storage = flaky
+
+		if rec := postRevoke(svc, revokeForm(client, refresh2, "refresh_token")); rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("first revoke during outage: %d %s, want 503", rec.Code, rec.Body)
+		}
+
+		// Store recovers; retry must revoke both access tokens and the refresh token.
+		flaky.failDeleteAccess = false
+		if rec := postRevoke(svc, revokeForm(client, refresh2, "refresh_token")); rec.Code != http.StatusOK {
+			t.Fatalf("retry revoke after recovery: %d %s, want 200", rec.Code, rec.Body)
+		}
+		for name, tok := range map[string]string{"access1": access1, "access2": access2} {
+			if rec, _ := serveAuthed(t, svc, tok); rec.Code != http.StatusUnauthorized {
+				t.Errorf("%s survived retry revocation: %d", name, rec.Code)
+			}
+		}
+	})
+
+	t.Run("live_refresh_prev_lookup_fails", func(t *testing.T) {
+		svc, client := newTestAuthService(t)
+		testUser(t, svc)
+		_, access1, refresh1 := codeGrant(t, svc, client)
+		_, refresh2 := rotateRefresh(t, svc, client, refresh1)
+
+		flaky := &failingDeleteAccessStore{Storage: svc.storage, failGetPrev: true}
+		svc.storage = flaky
+
+		if rec := postRevoke(svc, revokeForm(client, refresh2, "refresh_token")); rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("revoke with prev lookup outage: %d %s, want 503", rec.Code, rec.Body)
+		}
+		flaky.failGetPrev = false
+		if rec := postRevoke(svc, revokeForm(client, refresh2, "refresh_token")); rec.Code != http.StatusOK {
+			t.Fatalf("retry revoke after prev lookup recovery: %d %s, want 200", rec.Code, rec.Body)
+		}
+		if rec, _ := serveAuthed(t, svc, access1); rec.Code != http.StatusUnauthorized {
+			t.Errorf("prev access token survived retry revocation: %d", rec.Code)
+		}
+	})
+
+	t.Run("tombstone_revoke_fails_mid_chain", func(t *testing.T) {
+		svc, client := newTestAuthService(t)
+		testUser(t, svc)
+		_, _, refresh1 := codeGrant(t, svc, client)
+		access2, refresh2 := rotateRefresh(t, svc, client, refresh1)
+
+		flaky := &failingDeleteAccessStore{Storage: svc.storage, failDeleteAccess: true}
+		svc.storage = flaky
+
+		if rec := postRevoke(svc, revokeForm(client, refresh1, "refresh_token")); rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("tombstone revoke during outage: %d %s, want 503", rec.Code, rec.Body)
+		}
+		flaky.failDeleteAccess = false
+		if rec := postRevoke(svc, revokeForm(client, refresh1, "refresh_token")); rec.Code != http.StatusOK {
+			t.Fatalf("tombstone retry revoke: %d %s, want 200", rec.Code, rec.Body)
+		}
+		if rec, _ := serveAuthed(t, svc, access2); rec.Code != http.StatusUnauthorized {
+			t.Errorf("successor access token survived tombstone retry revocation: %d", rec.Code)
+		}
+		if rec := postToken(svc, refreshForm(client, refresh2)); rec.Code != http.StatusBadRequest {
+			t.Errorf("successor refresh token survived tombstone retry revocation: %d", rec.Code)
+		}
+	})
 }

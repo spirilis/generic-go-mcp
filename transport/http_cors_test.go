@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -75,6 +76,9 @@ func TestOriginAndPreflightRunBeforeAuth(t *testing.T) {
 			if resp.StatusCode != http.StatusUnauthorized || resp.Header.Get("Access-Control-Allow-Origin") != "http://localhost:5173" {
 				t.Errorf("allowed Origin, no token = %d (ACAO %q), want 401 with CORS headers", resp.StatusCode, resp.Header.Get("Access-Control-Allow-Origin"))
 			}
+			if expose := resp.Header.Get("Access-Control-Expose-Headers"); !strings.Contains(expose, "WWW-Authenticate") {
+				t.Errorf("Access-Control-Expose-Headers = %q, want WWW-Authenticate exposed for browser OAuth discovery", expose)
+			}
 		})
 	}
 }
@@ -86,6 +90,27 @@ func TestIsLoopbackHost(t *testing.T) {
 	} {
 		if got := isLoopbackHost(host); got != want {
 			t.Errorf("isLoopbackHost(%q) = %v, want %v", host, got, want)
+		}
+	}
+}
+
+func TestIsDefaultLocalOriginRejectsNonHTTPAndUserinfo(t *testing.T) {
+	for _, bad := range []string{
+		"javascript://localhost",
+		"file://localhost",
+		"//localhost",
+		"http://evil@localhost:8080",
+		"http://localhost:8080/path",
+		"http://localhost:8080?q=1",
+		"http://localhost:8080#frag",
+	} {
+		if isDefaultLocalOrigin(bad) {
+			t.Errorf("isDefaultLocalOrigin(%q) = true, want false", bad)
+		}
+	}
+	for _, good := range []string{"http://localhost", "http://localhost:5173", "https://127.0.0.1:8443", "http://[::1]:3000"} {
+		if !isDefaultLocalOrigin(good) {
+			t.Errorf("isDefaultLocalOrigin(%q) = false, want true", good)
 		}
 	}
 }

@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"math/big"
@@ -12,6 +13,10 @@ import (
 	"github.com/spirilis/generic-go-mcp/logging"
 	"github.com/spirilis/generic-go-mcp/transport"
 )
+
+func isJSONNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
 
 // xmcpHeaderBinding pairs a path (a chain of object property names) into a tool's
 // arguments with the HTTP header name that path's value must be mirrored into.
@@ -55,7 +60,7 @@ func walkXMCPProperties(props map[string]json.RawMessage, prefix []string, out *
 
 		if rawHeader, ok := prop["x-mcp-header"]; ok {
 			var header string
-			if err := json.Unmarshal(rawHeader, &header); err != nil {
+			if isJSONNull(rawHeader) || json.Unmarshal(rawHeader, &header) != nil {
 				// No header name means no way to check the binding. Refuse every call
 				// rather than let the argument through unchecked.
 				return headerMismatchErr("x-mcp-header on %q: value is not a string", dotted)
@@ -94,6 +99,9 @@ func schemaTypes(raw json.RawMessage) (types []string, ok bool) {
 	if len(raw) == 0 {
 		return nil, true
 	}
+	if isJSONNull(raw) {
+		return nil, false
+	}
 	var one string
 	if err := json.Unmarshal(raw, &one); err == nil {
 		return []string{one}, true
@@ -104,50 +112,64 @@ func schemaTypes(raw json.RawMessage) (types []string, ok bool) {
 	return nil, false
 }
 
-func lookupArgPath(args map[string]json.RawMessage, path []string) (json.RawMessage, bool) {
-	if len(path) == 0 || args == nil {
-		return nil, false
+// resolveBoundPath walks raw token-by-token along path, returning the bound property's raw
+// JSON value if present. Walking raw JSON tokens (instead of unmarshaling into a map, which
+// collapses duplicate keys) catches both:
+//   - case-variant keys ("Region" alongside or instead of "region"), and
+//   - exact duplicate keys ({"target":{"region":"eu"},"target":{}}, or {"tenant":"a","tenant":null})
+//
+// because encoding/json's struct binding merges duplicate objects, ignores null over prior
+// values, and matches keys case-insensitively. Only bound paths are inspected.
+func resolveBoundPath(raw json.RawMessage, path []string, prefix []string, header string) (json.RawMessage, bool, *transport.RPCError) {
+	if len(path) == 0 || len(raw) == 0 {
+		return nil, false, nil
 	}
-	raw, ok := args[path[0]]
-	if !ok {
-		return nil, false
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, false, nil
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil, false, nil
+	}
+	seg := path[0]
+	var matched json.RawMessage
+	seenExact := false
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, false, nil
+		}
+		k, ok := keyTok.(string)
+		if !ok {
+			return nil, false, nil
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, false, nil
+		}
+		if k != seg && strings.EqualFold(k, seg) {
+			variant := strings.Join(append(append([]string{}, prefix...), k), ".")
+			full := strings.Join(append(append([]string{}, prefix...), path...), ".")
+			return nil, false, invalidParamsErr("argument %q differs only in letter case from %q, which is mirrored into header %s", variant, full, header)
+		}
+		if k == seg {
+			if seenExact {
+				dup := strings.Join(append(append([]string{}, prefix...), k), ".")
+				return nil, false, invalidParamsErr("duplicate argument key %q on path mirrored into header %s", dup, header)
+			}
+			seenExact = true
+			matched = val
+		}
+	}
+	if !seenExact {
+		return nil, false, nil
 	}
 	if len(path) == 1 {
-		return raw, true
+		return matched, true, nil
 	}
-	var nested map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &nested); err != nil {
-		return nil, false
-	}
-	return lookupArgPath(nested, path[1:])
-}
-
-// caseVariantOnPath reports the first object along path (in args and the objects beneath it)
-// holding a key that differs from the path's segment only in letter case. encoding/json binds
-// keys to struct fields without regard to case, the last one winning, while the header check
-// looks the segment up exactly: {"region":"a","Region":"b"} would be checked as "a" and run as
-// "b", and a lone {"Region":"b"} would run unchecked. Only bound paths are inspected.
-func caseVariantOnPath(args map[string]json.RawMessage, path []string) (string, bool) {
-	for i, seg := range path {
-		for k := range args {
-			if k != seg && strings.EqualFold(k, seg) {
-				return strings.Join(append(append([]string{}, path[:i]...), k), "."), true
-			}
-		}
-		if i == len(path)-1 {
-			break
-		}
-		raw, ok := args[seg]
-		if !ok {
-			break
-		}
-		var nested map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &nested); err != nil {
-			break
-		}
-		args = nested
-	}
-	return "", false
+	return resolveBoundPath(matched, path[1:], append(append([]string{}, prefix...), seg), header)
 }
 
 // headerIntegerRE is the decimal form the spec has a client send for an integer ("42", "-7"):
@@ -191,6 +213,9 @@ func integerMatchesHeader(body, header string) bool {
 // value, per the type-conversion rules in the spec (string as-is, integer as decimal,
 // boolean as lowercase true/false). Numbers follow integerMatchesHeader.
 func argValueMatchesHeader(argVal json.RawMessage, headerVal string) bool {
+	if isJSONNull(argVal) {
+		return false
+	}
 	var s string
 	if err := json.Unmarshal(argVal, &s); err == nil {
 		return s == headerVal
@@ -224,19 +249,12 @@ func validateToolHeaders(ctx context.Context, tool Tool, arguments json.RawMessa
 		return nil
 	}
 
-	var args map[string]json.RawMessage
-	if len(arguments) > 0 {
-		_ = json.Unmarshal(arguments, &args)
-	}
-
 	for _, b := range bindings {
-		if key, found := caseVariantOnPath(args, b.path); found {
-			// Malformed arguments rather than a header mismatch: the body names the bound
-			// property in a spelling the schema does not have.
-			return invalidParamsErr("argument %q differs only in letter case from %q, which is mirrored into header %s", key, strings.Join(b.path, "."), b.header)
+		argVal, argPresent, pathErr := resolveBoundPath(arguments, b.path, nil, b.header)
+		if pathErr != nil {
+			return pathErr
 		}
 		headerVal, headerPresent := headers.Get(b.header)
-		argVal, argPresent := lookupArgPath(args, b.path)
 
 		if !argPresent {
 			if headerPresent {

@@ -102,10 +102,14 @@ func TestXMCPHeaderNumberTypeRejected(t *testing.T) {
 // header, so the tool's binding cannot be checked at all. Every call is refused rather than
 // the binding being dropped.
 func TestXMCPHeaderUnreadableNameFailsClosed(t *testing.T) {
-	schema := `{"type":"object","properties":{"x":{"type":"string","x-mcp-header":7}}}`
-	rerr := validateToolHeaders(headerCtx(), toolWithSchema(schema), json.RawMessage(`{"x":"a"}`))
-	if rerr == nil {
-		t.Fatal("want an error for a non-string x-mcp-header")
+	for _, schema := range []string{
+		`{"type":"object","properties":{"x":{"type":"string","x-mcp-header":7}}}`,
+		`{"type":"object","properties":{"x":{"type":"string","x-mcp-header":null}}}`,
+	} {
+		rerr := validateToolHeaders(headerCtx(), toolWithSchema(schema), json.RawMessage(`{"x":"a"}`))
+		if rerr == nil {
+			t.Fatalf("schema %s: want an error for a non-string x-mcp-header", schema)
+		}
 	}
 }
 

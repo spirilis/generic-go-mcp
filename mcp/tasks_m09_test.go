@@ -112,6 +112,21 @@ func TestTaskUpdateAfterInputTimeoutDoesNotResume(t *testing.T) {
 	}
 }
 
+// tasks/get on a task past its InputTimeout (not yet swept) cancels it immediately instead of
+// still advertising input_required and prompting the user for an answer that will be rejected.
+func TestTaskGetAfterInputTimeoutReturnsCancelled(t *testing.T) {
+	f := newTaskFixture(t, &TaskConfig{InputTimeout: 20 * time.Millisecond}, false)
+	id := f.start(t, "asker").TaskID
+	if w := f.waitStatus(t, id); w.Status != TaskStatusInputRequired {
+		t.Fatalf("status %q", w.Status)
+	}
+	time.Sleep(40 * time.Millisecond) // expired, before the 30s sweep timer fires
+	w := asTask(t, f.get(t, context.Background(), id))
+	if w.Status != TaskStatusCancelled {
+		t.Fatalf("tasks/get after InputTimeout returned %q, want cancelled", w.Status)
+	}
+}
+
 // countingStore counts deleteAll calls.
 type countingStore struct {
 	*memoryTaskStore

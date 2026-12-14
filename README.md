@@ -815,7 +815,7 @@ What the package relies on is written on the `Storage` interface. In short:
   to retry (see "Upgrading to v0.13.2"). Don't return a not-found sentinel for a failed query.
 - `Get*` returns expired records as they are. The callers check expiry.
 
-Two optional interfaces matter:
+Three optional interfaces matter:
 
 - **`auth.Sweeper`** (`Sweep(ctx, now, unusedClientAge) (int, error)`). The service calls it at
   start, every ten minutes and before `CompactStore`. It deletes expired auth requests, pending
@@ -833,9 +833,12 @@ Two optional interfaces matter:
   can both succeed.
 
 Persist every field of the records, including ones added later: since v0.15.0 a `RefreshToken`
-carries `FamilyID`, `AccessKey`, `Prev` and `Next`, and a `RegisteredClient` carries `NeverUsed`.
-A store that drops them stays safe (a rotated refresh token never works again), but replay
-revocation and the eviction of never-used registrations then do nothing.
+carries `FamilyID`, `AccessKey`, `Prev` and `Next`, and a `RegisteredClient` carries `Source` (since
+v0.14.1) and `NeverUsed` (since v0.15.0). Also treat `StoreConsent`/`HasConsent`'s `userID` argument
+as an opaque string (since v0.14.1 it carries `userID + "\x1f" + redirectDestination`, not a bare
+foreign key to `users.id`). A store that drops the new fields stays safe (a rotated refresh token
+never works again), but replay revocation, startup cleanup of removed `auth.clients`, and the
+eviction of never-used registrations then do nothing.
 
 `auth/storagetest` checks an implementation against all of this. It is an ordinary package, so
 your module can import it:

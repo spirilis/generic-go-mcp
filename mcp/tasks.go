@@ -728,24 +728,34 @@ func (m *taskManager) finishLocked(rec *taskRecord, now time.Time, status, msg s
 // fsync rather than one per record.
 func (m *taskManager) trimFinishedLocked(keep string) {
 	var dropped []string
-	for m.finishedSize > m.cfg.MaxFinishedBytes && len(m.finished) > 1 {
+	picked := make(map[string]bool)
+	remaining := m.finishedSize
+	for remaining > m.cfg.MaxFinishedBytes && len(m.finished)-len(picked) > 1 {
 		oldest, at := "", time.Time{}
 		for id, ref := range m.finished {
-			if id != keep && (oldest == "" || ref.at.Before(at)) {
+			if id != keep && !picked[id] && (oldest == "" || ref.at.Before(at)) {
 				oldest, at = id, ref.at
 			}
 		}
-		m.finishedSize -= m.finished[oldest].size
-		delete(m.finished, oldest)
-		delete(m.unsaved, oldest)
+		if oldest == "" {
+			break
+		}
+		picked[oldest] = true
+		remaining -= m.finished[oldest].size
 		dropped = append(dropped, oldest)
-		logging.Info("finished task dropped early: MaxFinishedBytes reached", "task", shortTaskID(oldest))
 	}
 	if len(dropped) == 0 {
 		return
 	}
 	if err := m.store.deleteAll(dropped); err != nil {
 		logging.Error("task store delete failed", "tasks", len(dropped), "error", err)
+		return
+	}
+	for _, id := range dropped {
+		m.finishedSize -= m.finished[id].size
+		delete(m.finished, id)
+		delete(m.unsaved, id)
+		logging.Info("finished task dropped early: MaxFinishedBytes reached", "task", shortTaskID(id))
 	}
 }
 
@@ -805,14 +815,17 @@ func (m *taskManager) sweepLocked(now time.Time) {
 	for id, ref := range m.finished {
 		if now.After(ref.expires) {
 			expired = append(expired, id)
-			m.finishedSize -= ref.size
-			delete(m.finished, id)
-			delete(m.unsaved, id)
 		}
 	}
 	if len(expired) > 0 {
 		if err := m.store.deleteAll(expired); err != nil {
 			logging.Error("task store sweep failed", "error", err)
+		} else {
+			for _, id := range expired {
+				m.finishedSize -= m.finished[id].size
+				delete(m.finished, id)
+				delete(m.unsaved, id)
+			}
 		}
 	}
 	for _, e := range m.active {
@@ -1037,6 +1050,10 @@ func (s *Server) handleTasksGet(ctx context.Context, meta *RequestMeta, params j
 		defer m.mu.Unlock()
 		if e.rec.Principal != principal {
 			return nil, unknownTaskErr()
+		}
+		if e.rec.Status == TaskStatusInputRequired && now.After(e.rec.ExpiresAt) {
+			m.expireInputLocked(e.rec, now)
+			return wireRecord(e.rec, ResultTypeComplete), nil
 		}
 		return m.wireLocked(e, ResultTypeComplete), nil
 	}
