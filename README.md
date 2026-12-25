@@ -163,7 +163,7 @@ rationale, the hard-cutover decisions, and a worked wire-to-Go-types example.
 ## Using this library from another project
 
 ```bash
-go get github.com/spirilis/generic-go-mcp@v0.15.1
+go get github.com/spirilis/generic-go-mcp@v0.15.2
 ```
 
 ## Quick Start
@@ -370,7 +370,8 @@ no per-provider path and no `redirect_url` key. The pending sign-in remembers wh
 to.
 
 With more than one provider, `/authorize` shows a small chooser page (`POST /authorize/provider`);
-with one, it redirects straight to it.
+with one, it redirects straight to it. The application can put a logo on each button (see "Logos on the
+sign-in page").
 
 #### GitHub
 
@@ -538,6 +539,40 @@ admin API to everyone.
 `auth.GetUserFromContext` the stored `*auth.User`. Do not build principal ids from
 `User.GitHubLogin`: it is empty for OIDC users and for GitHub providers not named `github`, so all of
 them would share one id. Use `auth.PrincipalFromContext`.
+
+#### Logos on the sign-in page
+
+`auth.WithProviderLogos` puts an image on each provider's button. The application supplies the bytes
+from wherever it likes: `go:embed`, a mounted file, a download at startup.
+
+```go
+//go:embed github.svg
+var githubLogo []byte
+
+authService, err := auth.NewAuthService(cfg.Auth,
+    auth.WithProviderLogos(func(p config.ProviderConfig) (*auth.Logo, error) {
+        switch {
+        case p.Type == config.ProviderTypeGitHub:
+            return &auth.Logo{Data: githubLogo, ContentType: "image/svg+xml"}, nil
+        case p.Name == "corp":
+            data, err := os.ReadFile("/etc/my-mcp/corp.png")
+            return &auth.Logo{Data: data}, err // PNG, JPEG, GIF and WebP are recognized
+        }
+        return nil, nil // no logo: the button keeps its text only
+    }))
+```
+
+- The function is called once per configured provider, in `NewAuthService` (`p.ClientSecret` is
+  blanked). Its error, or an image that is empty, over 64 KiB (`auth.MaxLogoBytes`), of another type
+  or not what its type says, fails `NewAuthService`. To start without a logo instead, return
+  `nil, nil`.
+- Images are shown 24×24 CSS pixels, scaled to fit, on a white tile in dark mode, so supply
+  the version meant for a light background.
+- They are embedded in the page as `data:` URIs: no extra route, and the browser contacts no other
+  host. There is no URL form.
+- There is no key for them under `auth:`, where an unknown key stops startup. An application that
+  wants logo paths in its config file keeps them in a section of its own.
+- With a single provider there is no sign-in page, so no logo is shown.
 
 #### Secrets from files (Helm, Kubernetes)
 
@@ -856,6 +891,12 @@ func TestConformance(t *testing.T) {
 
 It needs times kept to the microsecond, accepts times returned in another location, and treats a
 nil slice and an empty one alike. Run it with `-race` too: one subtest overlaps writes and reads.
+
+#### Upgrading to v0.15.2
+
+Nothing to change. New: `auth.WithProviderLogos`, `auth.Logo`, `auth.ProviderLogoFunc` and
+`auth.MaxLogoBytes` (see "Logos on the sign-in page"). Without the option the sign-in page and its
+headers are as they were.
 
 #### Upgrading to v0.15.1
 

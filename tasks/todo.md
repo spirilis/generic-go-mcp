@@ -1,3 +1,17 @@
+# v0.15.2: provider logos on the sign-in page (2026-12-25)
+
+- [x] `auth.WithProviderLogos(func(config.ProviderConfig) (*auth.Logo, error))`: bytes from the
+      application, validated in `NewAuthService`, embedded as `data:` URIs (`auth/logo.go`)
+- [x] Chooser buttons show them; `img-src data:` only on a chooser that has a logo
+- [x] Docs: README, CLAUDE.md, SECURITY-DESIGN-DECISIONS.md
+
+## Review
+
+- A hook over the resolved providers, not a map by name: provider names are the operator's, and the
+  legacy `auth.github` block has no entry in `Providers`. `Provider` (exported) is unchanged.
+- `go vet`, `go test -race ./...` pass. Rendered in Chromium at 360 and 800 px, light and dark, with
+  and without logos: images load, no CSP violation, labels line up, no request besides the page.
+
 # v0.15.0: the remaining verified audit items (2026-12-13) — DONE (uncommitted, untagged)
 
 Plan: ~/.claude/plans/take-a-look-at-federated-rose-of-26683c2b-ca65-56aa-a026-ca6b66efa06b.md (approved).

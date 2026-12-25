@@ -28,6 +28,7 @@ type serviceOptions struct {
 	adminRole      string
 	storage        Storage
 	allowedClients []string
+	providerLogos  ProviderLogoFunc
 }
 
 // WithRoles declares the roles this application understands.

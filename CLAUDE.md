@@ -191,6 +191,10 @@ Implements authentication and authorization for HTTP/SSE mode.
 
 **Components:**
 - GitHub OAuth 2.0 Authorization Code flow
+- Optional logos on the sign-in chooser's buttons (`auth/logo.go`, `auth.WithProviderLogos`): the
+  application returns image bytes per provider, checked at startup and embedded as `data:` URIs. Only
+  the chooser, and only when it has a logo, adds `img-src data:` to the CSP; the consent screen
+  never does (v0.15.2).
 - Per-client consent screen (`auth/consent.go`) before a client the operator did not list in
   `auth.clients` first receives a code. It closes the open-registration confused-deputy hole: see
   the README's "The consent screen". An approval is remembered per user, client and destination

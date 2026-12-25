@@ -35,11 +35,14 @@ func (svc *AuthService) startSignIn(w http.ResponseWriter, r *http.Request, pend
 		http.Error(w, "Could not start authorization; try again later", http.StatusServiceUnavailable)
 		return
 	}
-	view := chooserView{Issuer: svc.config.Issuer, Action: svc.config.Issuer + "/authorize/provider", RequestID: pending.ID}
+	view := chooserView{Issuer: svc.config.Issuer, Action: svc.config.Issuer + "/authorize/provider", RequestID: pending.ID, HasLogos: len(svc.logos) > 0}
 	for _, p := range svc.providers {
-		view.Providers = append(view.Providers, chooserProvider{Name: p.Name(), DisplayName: p.DisplayName()})
+		view.Providers = append(view.Providers, chooserProvider{Name: p.Name(), DisplayName: p.DisplayName(), Logo: svc.logos[p.Name()]})
 	}
 	setPageHeaders(w)
+	if view.HasLogos {
+		w.Header().Set("Content-Security-Policy", pageCSP+"; img-src data:")
+	}
 	w.WriteHeader(http.StatusOK)
 	_ = chooserTemplate.Execute(w, view)
 }
@@ -173,24 +176,32 @@ func (svc *AuthService) maxIdentityAge() time.Duration {
 	return RefreshTokenTTL
 }
 
+// pageCSP is the policy of the library's HTML pages. The chooser adds img-src data: when it has
+// logos to show, and nothing else ever does.
+const pageCSP = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
+
 // setPageHeaders sets the headers of the library's HTML pages (the chooser and the consent
 // screen); see renderConsent for why each one is there.
 func setPageHeaders(w http.ResponseWriter) {
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
-	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+	h.Set("Content-Security-Policy", pageCSP)
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Cache-Control", "no-store")
 	h.Set("Referrer-Policy", "no-referrer")
 }
 
-type chooserProvider struct{ Name, DisplayName string }
+type chooserProvider struct {
+	Name, DisplayName string
+	Logo              template.URL // a data: URI from Logo.dataURI, or empty
+}
 
 type chooserView struct {
 	Issuer    string
 	Action    string
 	RequestID string
+	HasLogos  bool // any provider has one: the others get an empty slot, so the labels line up
 	Providers []chooserProvider
 }
 
@@ -209,6 +220,13 @@ var chooserTemplate = template.Must(template.New("chooser").Parse(`<!DOCTYPE htm
   button { font-size: 1rem; padding: .7rem 1.4rem; border-radius: 6px; border: 1px solid #ccd0d5;
            background: #fff; cursor: pointer; text-align: left; }
   button:hover { border-color: #1a7f37; }
+  {{- if .HasLogos}}
+  button { display: flex; align-items: center; gap: .75rem; }
+  .logo { box-sizing: border-box; flex: none; width: 24px; height: 24px; object-fit: contain; }
+  @media (prefers-color-scheme: dark) {
+    img.logo { width: 32px; height: 32px; margin: -4px; padding: 4px; background: #fff; border-radius: 6px; }
+  }
+  {{- end}}
   @media (prefers-color-scheme: dark) {
     body { background: #18191a; color: #e4e6eb; }
     main { background: #242526; box-shadow: none; }
@@ -223,7 +241,7 @@ var chooserTemplate = template.Must(template.New("chooser").Parse(`<!DOCTYPE htm
   <form method="post" action="{{.Action}}">
     <input type="hidden" name="request" value="{{.RequestID}}">
     <div class="providers">
-      {{range .Providers}}<button type="submit" name="provider" value="{{.Name}}">Continue with {{.DisplayName}}</button>
+      {{range .Providers}}<button type="submit" name="provider" value="{{.Name}}">{{if .Logo}}<img class="logo" src="{{.Logo}}" alt="" width="24" height="24">{{else if $.HasLogos}}<span class="logo"></span>{{end}}Continue with {{.DisplayName}}</button>
       {{end}}
     </div>
   </form>

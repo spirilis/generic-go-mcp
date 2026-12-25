@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"html/template"
 	"net"
 	"slices"
 	"strings"
@@ -26,6 +27,10 @@ type AuthService struct {
 	// chooser lists them); providerByName indexes them.
 	providers      []Provider
 	providerByName map[string]Provider
+
+	// logos are the images on the chooser's buttons (WithProviderLogos), as data: URIs by
+	// provider name. Empty means none.
+	logos map[string]template.URL
 
 	// bg runs the providers' background fetches; Close stops them.
 	bg *background
@@ -120,6 +125,11 @@ func NewAuthService(cfg *config.AuthConfig, opts ...Option) (_ *AuthService, err
 		return nil, err
 	}
 
+	logos, err := resolveLogos(o.providerLogos, resolved.Providers)
+	if err != nil {
+		return nil, err
+	}
+
 	// Providers do no network I/O here: an unreachable IdP must not stop the server starting.
 	bg := newBackground()
 	providers := make([]Provider, 0, len(resolved.Providers))
@@ -152,6 +162,7 @@ func NewAuthService(cfg *config.AuthConfig, opts ...Option) (_ *AuthService, err
 		storage:              storage,
 		providers:            providers,
 		providerByName:       byName,
+		logos:                logos,
 		bg:                   bg,
 		tokenService:         NewTokenService(cfg.Issuer, storage),
 		access:               access,

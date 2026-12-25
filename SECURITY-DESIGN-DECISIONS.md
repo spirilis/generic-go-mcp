@@ -103,6 +103,20 @@ other host must use `https` (`checkRegisteredRedirectURI`, `auth/handlers.go`).
 **Why.** Native apps receive the code on a loopback listener (RFC 8252 §7.3), and Claude Code does
 exactly this. Clients from `auth.clients` are exempt: the operator chose them.
 
+### The sign-in chooser may show application-supplied images
+
+**What.** With `auth.WithProviderLogos`, the chooser embeds images as `data:` URIs, marks them safe
+for `html/template` (`template.URL`), and adds `img-src data:` to its Content-Security-Policy
+(`auth/logo.go`, `auth/signin.go`). SVG is accepted.
+
+**Why.** The images come from the application's own code at startup, never from a request, a client
+registration or an identity provider. The URI is built from a content type on a fixed list plus
+base64, so nothing in it can leave the attribute. An SVG in an `<img>` runs no scripts and loads
+nothing.
+
+**Bounds.** 64 KiB an image. No URL form, so the page contacts no other host. The consent screen, and
+a chooser without logos, keep the policy with no `img-src`.
+
 ### `invalid_client` and `unauthorized_client` answer 400, not 401
 
 The token endpoint answers client errors with 400 (`invalid_client`, `unauthorized_client`,
